@@ -8,9 +8,9 @@ typedef void (*wql_cq_free_fn)(void *query);
 typedef const char *(*wql_co_path_fn)(void *object);
 typedef const char *(*wql_co_id_fn)(void *object);
 
-static const char *kDataAppPrefix = "/Containers/Data/Application/";
-static const char *kPluginPrefix = "/Containers/Data/PluginKitPlugin/";
-static const char *kGroupPrefix = "/Containers/Shared/AppGroup/";
+static NSString * const kDataAppPrefix = @"/Containers/Data/Application/";
+static NSString * const kPluginPrefix = @"/Containers/Data/PluginKitPlugin/";
+static NSString * const kGroupPrefix = @"/Containers/Shared/AppGroup/";
 
 /// 规范成 /private/var/... 且去掉尾斜杠；不是容器路径时返回 nil
 static NSString *WQLNormalizeQueryPath(NSString *raw) {

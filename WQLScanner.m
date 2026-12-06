@@ -1192,6 +1192,59 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
               (unsigned long)gids.count, (unsigned long)added];
     }
 
+    // 最后一道兜底：App Group 容器的 Library/Preferences 文件名通常就是 group id
+    // （Telegram 是 group.ph.telegra.Telegraph.plist）。iOS 27 的 MCM 查询全空、
+    // metadata 又读不到时，只能靠文件名反查容器路径；只读文件名，不读内容。
+    NSMutableSet<NSString *> *wantedGroups = [NSMutableSet set];
+    for (WQLTarget *t in targets) {
+        for (NSString *g in t.groupBundleIDs) {
+            if (g.length) [wantedGroups addObject:g];
+        }
+    }
+    if (wantedGroups.count) {
+        NSString *groupRoot = @"/private/var/mobile/Containers/Shared/AppGroup";
+        NSString *groupErr = nil;
+        NSArray<NSString *> *kids = [self listChildrenOfDirectory:groupRoot error:&groupErr];
+        if (!kids.count) {
+            [self log:@"    Preferences 反查：AppGroup 根目录列不出（%@）",
+                  groupErr ?: @"无结果"];
+        } else {
+            NSMutableSet<NSString *> *havePaths = [NSMutableSet set];
+            for (NSDictionary *h in merged) {
+                NSString *p = h[@"path"];
+                if ([p isKindOfClass:[NSString class]] && p.length) [havePaths addObject:p];
+            }
+
+            NSUInteger readable = 0, prefAdded = 0;
+            for (NSString *container in kids) {
+                int64_t h = [[WQLEscape shared] consumeExtensionForPath:container error:nil];
+                if (h <= 0) continue;
+
+                NSString *prefs = [container stringByAppendingPathComponent:@"Library/Preferences"];
+                NSArray<NSString *> *files = [[NSFileManager defaultManager]
+                                              contentsOfDirectoryAtPath:prefs error:nil];
+                if (files.count) readable++;
+
+                for (NSString *f in files) {
+                    if (![f hasSuffix:@".plist"]) continue;
+                    NSString *gid = [f substringToIndex:f.length - 6];
+                    if (![wantedGroups containsObject:gid]) continue;
+                    if ([havePaths containsObject:container]) continue;
+
+                    WQLTarget *t = [WQLTargets matchGroupBundleID:gid inTargets:targets];
+                    if (!t) continue;
+                    [merged addObject:@{ @"path": container, @"bundle": gid, @"target": t.name }];
+                    [havePaths addObject:container];
+                    [self log:@"    ➕ Preferences 反查 %@（%@）→ %@", t.name, gid, container];
+                    prefAdded++;
+                }
+                [[WQLEscape shared] releaseHandle:h];
+            }
+            [self log:@"    Preferences 反查：%lu 个 group 容器，可读 %lu，补到 %lu 条",
+                  (unsigned long)kids.count, (unsigned long)readable, (unsigned long)prefAdded];
+        }
+    }
+
     return merged;
 }
 

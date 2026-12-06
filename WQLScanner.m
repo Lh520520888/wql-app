@@ -178,15 +178,19 @@ static NSString *WQLCanonicalContainerPath(NSString *p) {
     return p;
 }
 
-/// 数据容器路径判定：/private/var/mobile/Containers/Data/(Application|PluginKitPlugin)/<UUID>
+/// 容器路径判定：/private/var/mobile/Containers/(Data/(Application|PluginKitPlugin)|Shared/AppGroup)/<UUID>
 /// 26.x 的路径结尾带一个 "/"（长度 前缀+36+1），27.x 不带；两种都要认。
+/// App Group 必须算合法容器路径：iOS 27 上 metadata.plist / identity xattr 都读不到，
+/// group 只能靠 CSStore 记录表里的 bid→path 映射识别；这里漏掉 Shared/AppGroup，
+/// 就会像 Telegram 一样「CSStore 里明明有 group.ph.telegra.Telegraph，却一条都没采到」。
 static BOOL WQLIsDataContainerPath(NSString *s) {
     static NSString *const prefixes[] = {
         @"/private/var/mobile/Containers/Data/Application/",
         @"/private/var/mobile/Containers/Data/PluginKitPlugin/",
+        @"/private/var/mobile/Containers/Shared/AppGroup/",
     };
     if ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         NSString *pre = prefixes[i];
         if (s.length != pre.length + 36) continue;
         if (![s hasPrefix:pre]) continue;

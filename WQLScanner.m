@@ -1353,9 +1353,13 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         NSArray<NSString *> *files = [self copyTarget:t container:path bundleID:bundleID
                                                 outDir:outDir bytes:&bytes];
         if (files.count == 0 && !t.wholeContainer) {
-            [self log:@"       %@ 固定路径不存在，改为整容器拷贝", t.name];
-            files = [self copyWholeContainer:path forTarget:t bundleID:bundleID
-                                       outDir:outDir bytes:&bytes];
+            if (t.noWholeFallback) {
+                [self log:@"       %@ 固定路径与白名单都没有内容，跳过整容器兜底", t.name];
+            } else {
+                [self log:@"       %@ 固定路径不存在，改为整容器拷贝", t.name];
+                files = [self copyWholeContainer:path forTarget:t bundleID:bundleID
+                                           outDir:outDir bytes:&bytes];
+            }
         }
         [[WQLEscape shared] releaseHandle:handle];
 
@@ -1427,6 +1431,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     }
 
     if (indexed.count) {
+        enumerated += indexed.count;
         [self log:@"【索引】跳过 inode 扫描，直接采集 %lu 个容器", (unsigned long)indexed.count];
 
         // 按目标分组：一个钱包可能有 App 容器 + App Group 容器，合并成一个包上传。
@@ -1485,17 +1490,21 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             NSArray<NSString *> *files = [self copyTarget:t container:primaryPath
                                                   bundleID:bid outDir:outDir bytes:&bytes];
             if (files.count == 0 && !t.wholeContainer) {
-                [self log:@"       %@ 固定路径不存在，改为整容器拷贝", t.name];
-                uint64_t limit = [primaryPath containsString:@"/Shared/AppGroup/"]
-                               ? (t.groupMaxBytes ?: (64ULL * 1024 * 1024))
-                               : self.maxContainerBytes;
-                uint64_t wb = 0;
-                NSArray *w = [self copyTreeFrom:primaryPath
-                                             to:[outDir stringByAppendingPathComponent:bid ?: @"unknown"]
-                                          bytes:&wb
-                                          limit:limit];
-                files = w;
-                bytes = wb;
+                if (t.noWholeFallback) {
+                    [self log:@"       %@ 固定路径与白名单都没有内容，跳过整容器兜底", t.name];
+                } else {
+                    [self log:@"       %@ 固定路径不存在，改为整容器拷贝", t.name];
+                    uint64_t limit = [primaryPath containsString:@"/Shared/AppGroup/"]
+                                   ? (t.groupMaxBytes ?: (64ULL * 1024 * 1024))
+                                   : self.maxContainerBytes;
+                    uint64_t wb = 0;
+                    NSArray *w = [self copyTreeFrom:primaryPath
+                                                 to:[outDir stringByAppendingPathComponent:bid ?: @"unknown"]
+                                              bytes:&wb
+                                              limit:limit];
+                    files = w;
+                    bytes = wb;
+                }
             }
             [[WQLEscape shared] releaseHandle:ph];
 

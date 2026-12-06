@@ -23,6 +23,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 加新钱包只需要写 bundleID + 这份清单，不必逐个写相对路径。
 @property (nonatomic, copy) NSArray<NSString *> *whitelistNames;
 
+/// 固定路径和白名单都落空时，是否允许退化成「整容器拷贝」。
+/// Telegram / SMS 这类容器里绝大部分是 WebKit、CloudKit、图片缓存，
+/// 整包带走只会传几 MB 无关数据，所以把这两类关掉。
+@property (nonatomic, assign) BOOL noWholeFallback;
+
 - (BOOL)matchesBundleID:(NSString *)bundleID;
 
 @end

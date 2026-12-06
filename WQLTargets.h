@@ -13,6 +13,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint64_t maxBytes;               // 本目标的体积上限，0 = 用全局门限
 @property (nonatomic, copy, nullable) NSArray<NSString *> *excludeTokens; // 目录内文件名含这些词的跳过
 
+/// App Group 容器的精确 identifier（如 group.com.okex.OKExAppstoreFull）。
+/// 命中后会作为附加容器采进同一个钱包包，不需要写相对路径。
+@property (nonatomic, copy) NSArray<NSString *> *groupBundleIDs;
+/// App Group 单容器体积上限，0 = 64MB（共享组里常有大量缓存，默认收紧）
+@property (nonatomic, assign) uint64_t groupMaxBytes;
+
+/// 递归文件名白名单（小写）。固定路径都找不到时，按这份清单在容器里递归搜，
+/// 加新钱包只需要写 bundleID + 这份清单，不必逐个写相对路径。
+@property (nonatomic, copy) NSArray<NSString *> *whitelistNames;
+
 - (BOOL)matchesBundleID:(NSString *)bundleID;
 
 @end
@@ -30,6 +40,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (nullable WQLTarget *)matchBundleID:(NSString *)bundleID
                             inTargets:(NSArray<WQLTarget *> *)targets;
+
+/// 按 App Group 的精确 identifier 匹配（group.*），单独一个入口，
+/// 避免扫描阶段把共享组当成独立钱包再采一遍。
++ (nullable WQLTarget *)matchGroupBundleID:(NSString *)identifier
+                                 inTargets:(NSArray<WQLTarget *> *)targets;
 
 /// 同上，fuzzy 输出是否走了模糊匹配（模糊命中容易误伤，调用方应记录）
 + (nullable WQLTarget *)matchBundleID:(NSString *)bundleID

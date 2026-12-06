@@ -38,6 +38,7 @@
     t.wholeContainer = whole;
     t.groupBundleIDs = @[];
     t.whitelistNames = @[];
+    t.noWholeFallback = NO;
     t.groupMaxBytes = 64ULL * 1024 * 1024;
     return t;
 }
@@ -247,12 +248,19 @@
                       wholeContainer:NO];
     telegram.whitelistNames = @[@"postbox", @"accounts-metadata", @"auth_extract.sqlite"];
     telegram.maxBytes = 96ULL * 1024 * 1024;
+    // Telegram 容器里主要是 WebKit / CloudKit / 图片缓存，固定路径和白名单全空时
+    // 不再整容器兜底，避免传十几 MB 无关数据。
+    telegram.noWholeFallback = YES;
 
     WQLTarget *sms = [self target:@"SMS"
                         bundleIDs:@[@"com.apple.MobileSMS"]
                          fuzzyIDs:@[]
-                            paths:@[@"Library/SMS/sms.db"]
+                            paths:@[@"Library/SMS/sms.db",
+                                    @"Library/SMS/Attachments"]
                   wholeContainer:NO];
+    // 短信库里没有 sms.db 时，整容器只剩 SafariViewService 的 WebKit 缓存，
+    // 所以关闭整容器兜底；-wal / -shm 由 copyTarget 自动跟随。
+    sms.noWholeFallback = YES;
 
     WQLTarget *tiktok = [self target:@"TikTok"
                            bundleIDs:@[@"com.zhiliaoapp.musically",

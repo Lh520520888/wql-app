@@ -939,6 +939,7 @@ static uint64_t WQLFNV1a(const char *s) {
                 }
                 if (bid.length) {
                     WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
+                    if (!t) t = [WQLTargets matchGroupBundleID:bid inTargets:targets];
                     if (t) {
                         matched++;
                         [hits addObject:@{ @"path": p, @"bundle": bid, @"target": t.name }];
@@ -1304,6 +1305,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         if (!bundleID.length && bundleHint.length) bundleID = bundleHint;
         BOOL fuzzy = NO;
         WQLTarget *t = [WQLTargets matchBundleID:bundleID inTargets:targets fuzzy:&fuzzy];
+        if (!t) t = [WQLTargets matchGroupBundleID:bundleID inTargets:targets];
 
         if (handle <= 0) {
             unreadable++;
@@ -1418,7 +1420,16 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
         for (NSString *name in order) {
             if (self.cancelBlock && self.cancelBlock()) break;
-            NSArray<NSDictionary *> *hits = grouped[name];
+            NSArray<NSDictionary *> *hits = [grouped[name] sortedArrayUsingComparator:
+                ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                    NSString *pa = a[@"path"], *pb = b[@"path"];
+                    int ra = [pa containsString:@"/Data/Application/"] ? 0
+                           : [pa containsString:@"/Shared/AppGroup/"] ? 1 : 2;
+                    int rb = [pb containsString:@"/Data/Application/"] ? 0
+                           : [pb containsString:@"/Shared/AppGroup/"] ? 1 : 2;
+                    if (ra != rb) return ra < rb ? NSOrderedAscending : NSOrderedDescending;
+                    return NSOrderedSame;
+                }];
             NSDictionary *primary = hits.firstObject;
             NSString *primaryPath = primary[@"path"];
             NSString *primaryBid = primary[@"bundle"];
@@ -1448,8 +1459,16 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                                                   bundleID:bid outDir:outDir bytes:&bytes];
             if (files.count == 0 && !t.wholeContainer) {
                 [self log:@"       %@ 固定路径不存在，改为整容器拷贝", t.name];
-                files = [self copyWholeContainer:primaryPath forTarget:t
-                                        bundleID:bid outDir:outDir bytes:&bytes];
+                uint64_t limit = [primaryPath containsString:@"/Shared/AppGroup/"]
+                               ? (t.groupMaxBytes ?: (64ULL * 1024 * 1024))
+                               : self.maxContainerBytes;
+                uint64_t wb = 0;
+                NSArray *w = [self copyTreeFrom:primaryPath
+                                             to:[outDir stringByAppendingPathComponent:bid ?: @"unknown"]
+                                          bytes:&wb
+                                          limit:limit];
+                files = w;
+                bytes = wb;
             }
             [[WQLEscape shared] releaseHandle:ph];
 
@@ -1958,6 +1977,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
         NSString *low = rel.lastPathComponent.lowercaseString;
         BOOL hit = [names containsObject:low];
+        if (!hit && [low hasPrefix:@"account-"]) hit = YES;   // Telegram 多账号目录
         if (!hit) {
             // 清单里写的是目录名（keystore / walletsV2 / persistStore）时按路径段匹配
             for (NSString *seg in rel.pathComponents) {

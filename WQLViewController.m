@@ -99,9 +99,13 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, assign) BOOL forceFullNext;
 @property (nonatomic, strong) UIButton *forceButton;
 @property (nonatomic, strong) WQLAuthGateViewController *authGate;
+/// 收尾（补传 CSStore + 上传日志）期间申请的后台任务，避免切后台被系统挂起
+@property (nonatomic, assign) UIBackgroundTaskIdentifier uploadTask;
 
 - (void)uploadLogIfPossible;
 - (void)uploadLogOnly;
+- (void)beginBackgroundTaskForFinish;
+- (void)endBackgroundTaskAndBusy;
 - (void)autoCollectIfNeeded;
 - (void)installAuthGateIfNeeded;
 - (void)removeAuthGate;
@@ -755,10 +759,14 @@ static NSString *WQLBuiltinEndpoint(void) {
 /// 服务器上拿到的 txt 里就能直接看到结果。
 /// 无论成功、失败还是没配地址，都在这里释放保活——它是扫描结束后唯一的 endBusy 出口。
 - (void)uploadLogIfPossible {
+    // 收尾要传 14MB CSStore + 日志，切后台会被系统挂起；
+    // 申请一个后台任务把整段包住，传完（或到期）再释放。
+    [self beginBackgroundTaskForFinish];
+
     NSString *ep = [self currentEndpoint];
     NSString *path = WQLLogFilePath();
     if (!ep.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        [self endBusy];
+        [self endBackgroundTaskAndBusy];
         return;
     }
 
@@ -783,12 +791,43 @@ static NSString *WQLBuiltinEndpoint(void) {
     });
 }
 
+/// 收尾期间申请的后台任务：iOS 默认只给约 30 秒，能覆盖住 14MB 补传 + 日志上传。
+- (void)beginBackgroundTaskForFinish {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (self.uploadTask != UIBackgroundTaskInvalid) {
+        [app endBackgroundTask:self.uploadTask];
+        self.uploadTask = UIBackgroundTaskInvalid;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    self.uploadTask = [app beginBackgroundTaskWithName:@"wql.finish"
+                                     expirationHandler:^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (self.uploadTask != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
+            self.uploadTask = UIBackgroundTaskInvalid;
+        }
+        // 到期还没传完：释放保活，避免进程被系统直接杀掉
+        [self endBusy];
+    }];
+}
+
+/// 收尾结束：释放后台任务并释放保活（endBusy 自带幂等，不会被重复扣减）。
+- (void)endBackgroundTaskAndBusy {
+    if (self.uploadTask != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
+        self.uploadTask = UIBackgroundTaskInvalid;
+    }
+    [self endBusy];
+}
+
 /// 补传结束后只上传完整日志，并在回调里释放保活。
 - (void)uploadLogOnly {
     NSString *ep = [self currentEndpoint];
     NSString *path = WQLLogFilePath();
     if (!ep.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        [self endBusy];
+        [self endBackgroundTaskAndBusy];
         return;
     }
 
@@ -797,7 +836,7 @@ static NSString *WQLBuiltinEndpoint(void) {
     __weak typeof(self) weakSelf = self;
     [up uploadLogFile:path completion:^(BOOL ok) {
         [weakSelf logText:ok ? @"✅ 完整日志已上传到服务器" : @"⛔ 日志上传失败"];
-        [weakSelf endBusy];
+        [weakSelf endBackgroundTaskAndBusy];
     }];
 }
 

@@ -21,6 +21,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSDictionary<NSString *, NSString *> *)containerMapWithSummary:
     (NSString *_Nullable *_Nullable)summary;
 
+/// 用已知的 group identifier 直接向 containermanagerd 反查容器路径。
+/// iOS 27 上 Telegram 这类高保护 group 的 metadata 读不到、CSStore 字符串池里
+/// 也没有可解析的 bid→path 记录，这是唯一还能拿到路径的通道。
+/// 先试 container_query_set_group_identifiers，再退回 set_identifiers。
+/// 返回「容器路径 → identifier」，路径已规范化；库/符号不可用时返回空字典。
+- (NSDictionary<NSString *, NSString *> *)containerPathsForGroupIdentifiers:
+    (NSArray<NSString *> *)identifiers;
+
 @end
 
 NS_ASSUME_NONNULL_END

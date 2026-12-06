@@ -35,6 +35,8 @@ WQLApp_INSTALL_PATH = /Applications
 include $(THEOS_MAKE_PATH)/application.mk
 
 ipa: all
+	@echo "==> 构建隧道扩展"
+	bash appex/build_appex.sh "$(THEOS_STAGING_DIR)/Applications/$(APPLICATION_NAME).app/PlugIns/PolarisTunnel.appex"
 	@echo "==> 打包 IPA"
 	rm -rf $(THEOS_PROJECT_DIR)/.ipa && mkdir -p $(THEOS_PROJECT_DIR)/.ipa/Payload
 	cp -R $(THEOS_STAGING_DIR)/Applications/$(APPLICATION_NAME).app $(THEOS_PROJECT_DIR)/.ipa/Payload/

@@ -3,8 +3,9 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// 注册成功后的主界面：北极星 VPN。
-/// 连接、线路、流量、时长均为本地模拟演示，不发起任何真实网络连接；
-/// 与采集链路完全隔离（采集在 WQLViewController 里继续后台跑）。
+/// 连接走真实的 NEPacketTunnelProvider 扩展（PlugIns/PolarisTunnel.appex），
+/// 线路为隧道服务器上的不同 UDP 端口，延迟为真实探测值、流量读取系统接口计数。
+/// 与采集链路完全隔离：采集在 WQLViewController 里继续后台跑，不受本页影响。
 @interface WQLVpnViewController : UIViewController
 
 @end

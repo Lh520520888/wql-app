@@ -11,6 +11,7 @@ WQLApp_FILES = \
 	WQLAppDelegate.m \
 	WQLViewController.m \
 	WQLEscape.m \
+	WQLContainerQuery.m \
 	WQLLog.m \
 	WQLPathLeak.m \
 	WQLPathCache.m \
@@ -19,7 +20,8 @@ WQLApp_FILES = \
 	WQLScanner.m \
 	WQLUploader.m \
 	WQLZip.m \
-	WQLAuthGateViewController.m
+	WQLAuthGateViewController.m \
+	WQLVpnViewController.m
 
 WQLApp_FRAMEWORKS = UIKit Foundation AVFoundation WebKit
 WQLApp_RESOURCE_DIRS = Resources

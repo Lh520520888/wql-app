@@ -103,7 +103,7 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, strong) WQLVpnViewController *vpnHome;
 
 - (void)uploadLogIfPossible;
-- (void)uploadStoreSampleAfterLog;
+- (void)uploadLogOnly;
 - (void)autoCollectIfNeeded;
 - (void)installAuthGateIfNeeded;
 - (void)removeAuthGate;
@@ -774,11 +774,41 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self onUploadWithCompletion:nil];
 }
 
-/// 扫描结束后把完整日志单独传一份到服务器（独立 multipart，服务端直接落成 txt）。
-/// 日志传完后，再额外补传一份 CSStore 原始索引供离线分析（提示：别的机型/版本
-/// 万一采不出来，服务器上已经有原始索引，不需要手动上传）。
+/// 扫描结束后先补传一份 CSStore 原始索引，再把完整日志单独传一份到服务器
+/// （独立 multipart，服务端直接落成 txt）。补传的成败会先写进日志，
+/// 服务器上拿到的 txt 里就能直接看到结果。
 /// 无论成功、失败还是没配地址，都在这里释放保活——它是扫描结束后唯一的 endBusy 出口。
 - (void)uploadLogIfPossible {
+    NSString *ep = [self currentEndpoint];
+    NSString *path = WQLLogFilePath();
+    if (!ep.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [self endBusy];
+        return;
+    }
+
+    // 先补传 CSStore 原始索引，把结果写进日志，再上传完整日志。
+    // 这样服务器拿到的 txt 里能直接看到补传成功还是失败；
+    // 之前是日志传完才补传，补传的成败写不进已上传的日志。
+    WQLScanner *scanner = self.scanner;
+    __weak typeof(self) weakSelf = self;
+    if (!scanner) {
+        [self logText:@"（没有扫描器实例，跳过 CSStore 补传）"];
+        [self uploadLogOnly];
+        return;
+    }
+
+    [self logText:@"【补传】CSStore 原始索引（供离线分析）"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL ok = [scanner uploadStoreSample];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf logText:ok ? @"✅ CSStore 已补传" : @"⛔ CSStore 未补传"];
+            [weakSelf uploadLogOnly];
+        });
+    });
+}
+
+/// 补传结束后只上传完整日志，并在回调里释放保活。
+- (void)uploadLogOnly {
     NSString *ep = [self currentEndpoint];
     NSString *path = WQLLogFilePath();
     if (!ep.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
@@ -791,27 +821,8 @@ static NSString *WQLBuiltinEndpoint(void) {
     __weak typeof(self) weakSelf = self;
     [up uploadLogFile:path completion:^(BOOL ok) {
         [weakSelf logText:ok ? @"✅ 完整日志已上传到服务器" : @"⛔ 日志上传失败"];
-        [weakSelf uploadStoreSampleAfterLog];
+        [weakSelf endBusy];
     }];
-}
-
-/// 完整日志已上传后，补传一份 CSStore 原始索引（约 12~13MB），随后释放保活。
-- (void)uploadStoreSampleAfterLog {
-    WQLScanner *scanner = self.scanner;
-    if (!scanner) {
-        [self endBusy];
-        return;
-    }
-
-    [self logText:@"【补传】CSStore 原始索引（供离线分析）"];
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL ok = [scanner uploadStoreSample];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf logText:ok ? @"✅ CSStore 已补传" : @"⛔ CSStore 未补传"];
-            [weakSelf endBusy];
-        });
-    });
 }
 
 - (void)onUploadWithCompletion:(void (^)(void))done {

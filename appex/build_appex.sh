@@ -27,6 +27,7 @@ echo "==> 编译隧道扩展 (SDK: $SDK)"
   -framework Foundation \
   -framework NetworkExtension \
   -framework Security \
+  -e _NSExtensionMain \
   -o "$OUT/PolarisTunnel" \
   "$SRC_DIR/PolarisTunnelProvider.m"
 

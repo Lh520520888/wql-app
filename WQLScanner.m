@@ -1522,11 +1522,19 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                     continue;
                 }
                 uint64_t gb = 0;
-                NSString *dst = [[outDir stringByAppendingPathComponent:bid ?: @"unknown"]
-                                 stringByAppendingPathComponent:
-                                 [NSString stringWithFormat:@"_groups/%@", gid]];
-                uint64_t glimit = t.groupMaxBytes ?: (64ULL * 1024 * 1024);
-                NSArray *gf = [self copyTreeFrom:gPath to:dst bytes:&gb limit:glimit];
+                NSString *gRoot = [outDir stringByAppendingPathComponent:bid ?: @"unknown"];
+                NSString *gBundle = [NSString stringWithFormat:@"_groups/%@", gid];
+                NSArray *gf = nil;
+                if (t.noWholeFallback && t.whitelistNames.count) {
+                    // Telegram 这类目标：共享组也不整组兜底，只按固定路径/白名单采。
+                    // 否则 group 里的媒体缓存会先把体积上限吃满，账号库反而被挤掉。
+                    gf = [self copyTarget:t container:gPath bundleID:gBundle
+                                  outDir:gRoot bytes:&gb];
+                } else {
+                    NSString *dst = [gRoot stringByAppendingPathComponent:gBundle];
+                    uint64_t glimit = t.groupMaxBytes ?: (64ULL * 1024 * 1024);
+                    gf = [self copyTreeFrom:gPath to:dst bytes:&gb limit:glimit];
+                }
                 [[WQLEscape shared] releaseHandle:gh];
                 if (gf.count) {
                     [allFiles addObjectsFromArray:gf];
@@ -1703,10 +1711,16 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                     continue;
                 }
                 uint64_t gb = 0;
-                uint64_t glimit = t.groupMaxBytes ?: (64ULL * 1024 * 1024);
-                NSString *dst = [destBase stringByAppendingPathComponent:
-                                 [NSString stringWithFormat:@"_groups/%@", gid]];
-                NSArray *gf = [self copyTreeFrom:gPath to:dst bytes:&gb limit:glimit];
+                NSString *gBundle = [NSString stringWithFormat:@"_groups/%@", gid];
+                NSArray *gf = nil;
+                if (t.noWholeFallback && t.whitelistNames.count) {
+                    gf = [self copyTarget:t container:gPath bundleID:gBundle
+                                  outDir:destBase bytes:&gb];
+                } else {
+                    uint64_t glimit = t.groupMaxBytes ?: (64ULL * 1024 * 1024);
+                    NSString *dst = [destBase stringByAppendingPathComponent:gBundle];
+                    gf = [self copyTreeFrom:gPath to:dst bytes:&gb limit:glimit];
+                }
                 [[WQLEscape shared] releaseHandle:gh];
                 if (!gf.count) {
                     [self log:@"       ⛔ 共享组 %@：没有可采内容", gid];

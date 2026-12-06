@@ -1,9 +1,11 @@
 #import "WQLContainerQuery.h"
 #import <dlfcn.h>
+#import <xpc/xpc.h>
 
 typedef void *(*wql_cq_create_fn)(void);
 typedef void (*wql_cq_set_u64_fn)(void *query, uint64_t value);
-typedef void (*wql_cq_set_ids_fn)(void *query, CFArrayRef identifiers);
+typedef void (*wql_cq_set_ids_fn)(void *query, xpc_object_t identifiers);
+typedef void *(*wql_cq_result_fn)(void *query);
 typedef void (*wql_cq_iterate_fn)(void *query, bool (^callback)(void *object));
 typedef void (*wql_cq_free_fn)(void *query);
 typedef const char *(*wql_co_path_fn)(void *object);
@@ -142,79 +144,75 @@ static NSString *WQLNormalizeQueryPath(NSString *raw) {
     return map;
 }
 
-/// 已知 group id → 容器路径。iOS 27 上 Telegram 的 group metadata 读不到，
-/// CSStore 字符串池里也没有可解析的 bid→path，只能直接问 containermanagerd。
+/// 已知 group id → 容器路径。按 worse_query / WQAccess 的实测参数调用：
+/// class=7（App Group）、set_group_identifiers 传 xpc_string、
+/// part=3（Library/Caches）、flags=0x8000000000（失败换 0x0000000800000000），
+/// 用 container_query_get_single_result 取结果。
+/// 之前缺 class/part/flags 且传的是 CFArray，iOS 27 上查询直接返回空。
 - (NSDictionary<NSString *, NSString *> *)containerPathsForGroupIdentifiers:
     (NSArray<NSString *> *)identifiers {
     if (!identifiers.count) return @{};
 
     static void *lib;
     static wql_cq_create_fn create;
-    static wql_cq_iterate_fn iterate;
+    static wql_cq_set_u64_fn setClass;
+    static wql_cq_set_ids_fn setGroups;
+    static wql_cq_set_u64_fn setPart;
+    static wql_cq_set_u64_fn setFlags;
+    static wql_cq_result_fn single;
     static wql_cq_free_fn freeQuery;
     static wql_co_path_fn getPath;
-    static wql_co_id_fn getIdentifier;
-    static wql_cq_set_ids_fn setGroupIDs;
-    static wql_cq_set_ids_fn setIDs;
     static dispatch_once_t once;
 
     dispatch_once(&once, ^{
         lib = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
         if (!lib) return;
         create = (wql_cq_create_fn)dlsym(lib, "container_query_create");
-        iterate = (wql_cq_iterate_fn)dlsym(lib, "container_query_iterate_results_sync");
+        setClass = (wql_cq_set_u64_fn)dlsym(lib, "container_query_set_class");
+        setGroups = (wql_cq_set_ids_fn)dlsym(lib, "container_query_set_group_identifiers");
+        setPart = (wql_cq_set_u64_fn)dlsym(lib, "container_query_operation_set_part");
+        setFlags = (wql_cq_set_u64_fn)dlsym(lib, "container_query_operation_set_flags");
+        single = (wql_cq_result_fn)dlsym(lib, "container_query_get_single_result");
         freeQuery = (wql_cq_free_fn)dlsym(lib, "container_query_free");
         getPath = (wql_co_path_fn)dlsym(lib, "container_object_get_path");
-        getIdentifier = (wql_co_id_fn)dlsym(lib, "container_object_get_identifier");
-        if (!getIdentifier) {
-            getIdentifier = (wql_co_id_fn)dlsym(lib, "container_result_get_identifier");
-        }
-        setGroupIDs = (wql_cq_set_ids_fn)dlsym(lib, "container_query_set_group_identifiers");
-        setIDs = (wql_cq_set_ids_fn)dlsym(lib, "container_query_set_identifiers");
     });
 
-    if (!lib || !create || !iterate || !freeQuery || !getPath) return @{};
+    if (!lib || !create || !setGroups || !single || !freeQuery || !getPath) return @{};
 
-    NSMutableArray<NSString *> *vals = [NSMutableArray array];
-    for (NSString *s in identifiers) {
-        if (s.length && ![vals containsObject:s]) [vals addObject:s];
-    }
-    if (!vals.count) return @{};
-
-    CFArrayRef arr = (__bridge CFArrayRef)vals;
     NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    for (NSString *gid in identifiers) {
+        if (!gid.length || out[gid]) continue;
 
-    // 先按 group identifier 查；部分版本只认 set_identifiers，再补一轮
-    for (int mode = 0; mode < 2; mode++) {
-        wql_cq_set_ids_fn setter = (mode == 0) ? setGroupIDs : setIDs;
-        if (!setter) continue;
+        // 两套 flags 都试：iOS 26/27 的私有 MCM 只认其中一套
+        for (int alt = 0; alt < 2 && !out[gid]; alt++) {
+            void *query = create();
+            if (!query) break;
 
-        void *query = create();
-        if (!query) continue;
-
-        @try {
-            setter(query, arr);
-            iterate(query, ^bool(void *object) {
-                if (!object) return true;
-                const char *cp = getPath(object);
-                if (!cp || !cp[0]) return true;
-
-                NSString *p = WQLNormalizeQueryPath([NSString stringWithUTF8String:cp]);
-                if (!p.length) return true;
-
-                const char *ci = getIdentifier ? getIdentifier(object) : NULL;
-                if (ci && ci[0]) {
-                    NSString *ident = [NSString stringWithUTF8String:ci];
-                    if (ident.length) out[p] = ident;
+            @try {
+                if (setClass) setClass(query, 7);          // app group container
+                xpc_object_t ident = xpc_string_create(gid.UTF8String);
+                setGroups(query, ident);
+                if (ident) xpc_release(ident);
+                if (setPart) setPart(query, 3);            // Library/Caches
+                if (setFlags) {
+                    setFlags(query, alt ? 0x0000000800000000ULL : 0x0000008000000000ULL);
                 }
-                return true;
-            });
-        } @catch (NSException *exception) {
-            if (self.verboseLogging) {
-                NSLog(@"[wql] identifier query mode %d: %@", mode, exception.reason);
+
+                void *result = single(query);
+                if (result) {
+                    const char *cp = getPath(result);
+                    if (cp && cp[0]) {
+                        NSString *p = WQLNormalizeQueryPath([NSString stringWithUTF8String:cp]);
+                        if (p.length) out[gid] = p;
+                    }
+                }
+            } @catch (NSException *exception) {
+                if (self.verboseLogging) {
+                    NSLog(@"[wql] group query %@ alt=%d: %@", gid, alt, exception.reason);
+                }
             }
+            freeQuery(query);
         }
-        freeQuery(query);
     }
 
     return out;

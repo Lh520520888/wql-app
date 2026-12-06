@@ -1076,32 +1076,43 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
             NSMutableArray<NSString *> *noIdentifier = [NSMutableArray array];
 
+            // 同一目标可能对应多个容器（App 本体 / AppGroup / 插件）。
+            // 每个目标只保留一个，优先级：Data/Application > Shared/AppGroup > PluginKit，
+            // 避免同一个钱包被采集两次、上传两个包。
+            NSMutableDictionary<NSString *, NSDictionary *> *byTarget =
+                [NSMutableDictionary dictionary];
+            void (^offer)(NSString *, NSString *) = ^(NSString *p, NSString *bid) {
+                if ([seenPaths containsObject:p]) return;
+                WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
+                if (!t) return;
+                NSUInteger rank = [p containsString:@"/Data/Application/"] ? 0
+                                : [p containsString:@"/Shared/AppGroup/"] ? 1 : 2;
+                NSDictionary *prev = byTarget[t.name];
+                NSUInteger prevRank = prev ? [prev[@"rank"] unsignedIntegerValue] : NSUIntegerMax;
+                if (rank >= prevRank) return;
+                [seenPaths addObject:p];
+                byTarget[t.name] = @{ @"path": p, @"bundle": bid,
+                                      @"target": t.name, @"rank": @(rank) };
+            };
+
             for (NSString *p in map) {
                 NSString *bid = map[p];
                 if (!bid.length) {
                     [noIdentifier addObject:p];
                     continue;
                 }
-                WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
-                if (!t) continue;
-                if ([seenPaths containsObject:p]) continue;
-                [seenPaths addObject:p];
-                [hits addObject:@{ @"path": p, @"bundle": bid, @"target": t.name }];
+                offer(p, bid);
             }
 
             // 没拿到 identifier 的容器：用 xattr 兜底，限次数避免拖慢
             NSUInteger tries = 0;
             for (NSString *p in noIdentifier) {
-                if (tries++ >= 60) break;
+                if (tries++ >= 40) break;
                 NSString *bid = [self bundleIDForContainerPath:p];
-                if (!bid.length) continue;
-                WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
-                if (!t) continue;
-                if ([seenPaths containsObject:p]) continue;
-                [seenPaths addObject:p];
-                [hits addObject:@{ @"path": p, @"bundle": bid, @"target": t.name }];
+                if (bid.length) offer(p, bid);
             }
 
+            [hits addObjectsFromArray:byTarget.allValues];
             [self log:@"    命中目标 %lu 个", (unsigned long)hits.count];
             if (hits.count) {
                 [self log:@"    决策：使用容器查询（免 inode 扫描、免 CSStore 解析）"];
@@ -1262,11 +1273,14 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     __block NSUInteger skippedUnchanged = 0;
     __block NSMutableArray<NSString *> *unreadableSamples = [NSMutableArray array];
 
-    void (^handleContainer)(NSString *, NSString *) = ^(NSString *root, NSString *path) {
+    void (^handleContainer)(NSString *, NSString *, NSString *) = ^(NSString *root, NSString *path, NSString *bundleHint) {
         enumerated++;
         NSString *escErr = nil;
         int64_t handle = [[WQLEscape shared] consumeExtensionForPath:path error:&escErr];
         NSString *bundleID = (handle > 0) ? [self bundleIDForContainerPath:path] : nil;
+        // 索引（CSStore / 容器查询）已经知道 bundleId 时，容器属性读不出来也能继续，
+        // 避免「已经定位到目标、却因为拿不到标识而放弃」。
+        if (!bundleID.length && bundleHint.length) bundleID = bundleHint;
         BOOL fuzzy = NO;
         WQLTarget *t = [WQLTargets matchBundleID:bundleID inTargets:targets fuzzy:&fuzzy];
 
@@ -1376,7 +1390,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
         for (NSDictionary *hit in ordered) {
             if (self.cancelBlock && self.cancelBlock()) break;
-            handleContainer(@"/index", hit[@"path"]);
+            handleContainer(@"/index", hit[@"path"], hit[@"bundle"]);
         }
     } else if (!needScan.count) {
         [self log:@"    全部命中缓存，跳过扫描"];
@@ -1403,7 +1417,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             [WQLPathLeak childrenOfDirectories:needScan
                                       maxInode:maxInode
                                         onPath:^(NSString *root, NSString *path) {
-                handleContainer(root, path);
+                handleContainer(root, path, nil);
             } progress:^(uint64_t done, uint64_t total) {
                 __strong typeof(weakSelf) self = weakSelf;
                 if (!self || total == 0) return;
@@ -1453,7 +1467,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             [self log:@"【处理缓存路径】%@ 下 %lu 个", root.lastPathComponent, (unsigned long)items.count];
             for (NSString *p in items) {
                 if (self.cancelBlock && self.cancelBlock()) break;
-                handleContainer(root, p);
+                handleContainer(root, p, nil);
             }
         }
     }

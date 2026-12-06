@@ -1157,7 +1157,42 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         }
     }
 
-    return [self discoverContainersViaStore:targets];
+    NSArray<NSDictionary *> *storeHits = [self discoverContainersViaStore:targets];
+    NSMutableArray<NSDictionary *> *merged = [storeHits mutableCopy] ?: [NSMutableArray array];
+
+    // 用已知 group id 直接向 containermanagerd 反查路径：
+    // iOS 27 上 Telegram 这类高保护 group 的 metadata 读不到、CSStore 池里
+    // 也没有可解析的 bid→path，这是唯一还能拿到容器路径的通道。
+    NSMutableArray<NSString *> *gids = [NSMutableArray array];
+    for (WQLTarget *t in targets) {
+        for (NSString *g in t.groupBundleIDs) {
+            if (g.length && ![gids containsObject:g]) [gids addObject:g];
+        }
+    }
+    if (gids.count) {
+        NSDictionary<NSString *, NSString *> *gmap =
+            [[WQLContainerQuery shared] containerPathsForGroupIdentifiers:gids];
+        NSUInteger added = 0;
+        if (gmap.count) {
+            NSMutableSet<NSString *> *have = [NSMutableSet set];
+            for (NSDictionary *h in merged) {
+                NSString *p = h[@"path"];
+                if ([p isKindOfClass:[NSString class]] && p.length) [have addObject:p];
+            }
+            for (NSString *p in gmap) {
+                NSString *gid = gmap[p];
+                WQLTarget *t = [WQLTargets matchGroupBundleID:gid inTargets:targets];
+                if (!t || [have containsObject:p]) continue;
+                [merged addObject:@{ @"path": p, @"bundle": gid, @"target": t.name }];
+                [self log:@"    ➕ identifier 反查 %@（%@）→ %@", t.name, gid, p];
+                added++;
+            }
+        }
+        [self log:@"    identifier 反查：%lu 个 group id，补到 %lu 条容器",
+              (unsigned long)gids.count, (unsigned long)added];
+    }
+
+    return merged;
 }
 
 /// 回传本轮索引里找到的 CSStore（诊断文本一起打包）。

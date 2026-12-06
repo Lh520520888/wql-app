@@ -21,6 +21,9 @@
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#ifndef IP_BOUND_IF
+#define IP_BOUND_IF 25          /* Darwin: bind socket to a specific interface */
+#endif
 #import <fcntl.h>
 #import <unistd.h>
 #import <string.h>

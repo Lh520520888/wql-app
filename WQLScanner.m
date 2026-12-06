@@ -4,6 +4,7 @@
 #import "WQLPathCache.h"
 #import "WQLLog.h"
 #import "WQLUploader.h"
+#import "WQLContainerQuery.h"
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
@@ -406,7 +407,12 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
 - (void)prunePendingIfNeeded;
 - (void)probeLaunchServices:(NSArray<WQLTarget *> *)targets;
 - (NSArray<NSDictionary *> *)discoverContainersViaStore:(NSArray<WQLTarget *> *)targets;
+- (NSArray<NSDictionary *> *)discoverContainersSmart:(NSArray<WQLTarget *> *)targets;
+- (BOOL)locateStoreSampleIfNeeded;
+- (void)rememberStoreSampleContainer:(NSString *)container name:(NSString *)name;
 @property (nonatomic, assign, readwrite) BOOL lastRunUsable;
+/// 智能发现：优先用 containermanagerd 直接枚举（最快），不可用时回退 CSStore
+@property (nonatomic, assign) BOOL useContainerQuery;
 /// 本轮索引里找到的「容器路径最多」的那份 CSStore，供流程结束后无条件补传
 @property (nonatomic, copy) NSString *storeSampleContainer;
 @property (nonatomic, copy) NSString *storeSampleName;
@@ -420,6 +426,7 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
         _maxInode = 0;
         _maxContainerBytes = 800ULL * 1024 * 1024;
         _includeExtras = NO;
+        _useContainerQuery = YES;
 
         // 清掉上次被系统杀掉时残留的待上传目录（先同步列一遍，避免删到本轮新建的 stage）
         NSFileManager *fm0 = [NSFileManager defaultManager];
@@ -954,12 +961,164 @@ static uint64_t WQLFNV1a(const char *s) {
         self.storeSampleContainer = dumpContainer;
         self.storeSampleName = dumpName;
         self.storeSampleDiag = [diag copy];
+        [self rememberStoreSampleContainer:dumpContainer name:dumpName];
     }
 
     [self log:@"    daemon 容器 %lu 个，csstore %lu 个，命中目标 %lu 个，耗时 %.1f 秒",
           (unsigned long)opened, (unsigned long)stores,
           (unsigned long)hits.count, -[t0 timeIntervalSinceNow]];
     return hits;
+}
+
+#pragma mark - 智能发现（容器查询优先，CSStore 兜底）
+
+- (void)rememberStoreSampleContainer:(NSString *)container name:(NSString *)name {
+    if (!container.length || !name.length) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:container forKey:@"WQLStoreSampleContainer"];
+    [d setObject:name forKey:@"WQLStoreSampleName"];
+}
+
+/// 统计字节串出现次数（用于挑「容器路径最多」的 store）
+static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *token) {
+    size_t tokenLen = strlen(token);
+    if (!tokenLen || size < tokenLen) return 0;
+    NSUInteger count = 0;
+    const char *needle = token;
+    for (size_t i = 0; i + tokenLen <= size; i++) {
+        if (base[i] != (uint8_t)needle[0]) continue;
+        if (memcmp(base + i, needle, tokenLen) == 0) {
+            count++;
+            i += tokenLen - 1;
+        }
+    }
+    return count;
+}
+
+/// 只为「回传样本」定位 CSStore：先用上次记住的容器，失效了才扫一遍 InternalDaemon。
+/// 容器查询模式下发现阶段不再扫 store，这里保证每轮仍有一份可回传的样本。
+- (BOOL)locateStoreSampleIfNeeded {
+    if (self.storeSampleName.length && self.storeSampleContainer.length) return YES;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *cachedContainer = [d stringForKey:@"WQLStoreSampleContainer"];
+    NSString *cachedName = [d stringForKey:@"WQLStoreSampleName"];
+
+    if (cachedContainer.length && cachedName.length) {
+        int64_t h = [[WQLEscape shared] consumeExtensionForPath:cachedContainer error:nil];
+        if (h > 0) {
+            NSString *src = [[cachedContainer stringByAppendingPathComponent:@"Library/Caches"]
+                             stringByAppendingPathComponent:cachedName];
+            BOOL exists = [fm fileExistsAtPath:src];
+            [[WQLEscape shared] releaseHandle:h];
+            if (exists) {
+                self.storeSampleContainer = cachedContainer;
+                self.storeSampleName = cachedName;
+                self.storeSampleDiag = @"（容器查询模式：样本取自上次定位的 store）";
+                [self log:@"    CSStore 样本：复用上次定位"];
+                return YES;
+            }
+            [self log:@"    CSStore 样本：上次位置已失效，重新定位"];
+        }
+    }
+
+    NSDate *t0 = [NSDate date];
+    NSArray<NSString *> *daemons =
+        [WQLPathLeak childrenOfDirectory:@"/private/var/mobile/Containers/Data/InternalDaemon"
+                             upToInode:3000000];
+    NSString *bestContainer = nil, *bestName = nil;
+    NSUInteger bestPaths = 0;
+    for (NSString *container in daemons) {
+        int64_t h = [[WQLEscape shared] consumeExtensionForPath:container error:nil];
+        if (h <= 0) continue;
+        NSString *caches = [container stringByAppendingPathComponent:@"Library/Caches"];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:caches error:nil]) {
+            if (![name hasSuffix:@".csstore"]) continue;
+            NSData *data = [NSData dataWithContentsOfFile:[caches stringByAppendingPathComponent:name]
+                                                  options:NSDataReadingMappedIfSafe
+                                                    error:nil];
+            if (data.length < 0x1000 || memcmp(data.bytes, "bdsl", 4) != 0) continue;
+            NSUInteger n = WQLCountToken(data.bytes, data.length, "/var/mobile/Containers/");
+            if (n > bestPaths) {
+                bestPaths = n;
+                bestContainer = container;
+                bestName = name;
+            }
+        }
+        [[WQLEscape shared] releaseHandle:h];
+    }
+    if (bestContainer.length && bestName.length) {
+        self.storeSampleContainer = bestContainer;
+        self.storeSampleName = bestName;
+        self.storeSampleDiag = @"（容器查询模式：样本为独立定位结果）";
+        [self rememberStoreSampleContainer:bestContainer name:bestName];
+        [self log:@"    CSStore 样本：独立定位完成（%lu 个容器路径，%.1f 秒）",
+              (unsigned long)bestPaths, -[t0 timeIntervalSinceNow]];
+        return YES;
+    }
+    [self log:@"    CSStore 样本：未找到可用 store，本轮不回传"];
+    return NO;
+}
+
+/// 智能发现：先用 containermanagerd 直接枚举（路径 + identifier 一次拿到），
+/// 覆盖不到目标时回退 CSStore 索引，最后由调用方决定是否扫 inode。
+- (NSArray<NSDictionary *> *)discoverContainersSmart:(NSArray<WQLTarget *> *)targets {
+    if (self.useContainerQuery) {
+        [self log:@"【索引】容器查询（containermanagerd）"];
+        NSString *summary = nil;
+        NSDictionary<NSString *, NSString *> *map =
+            [[WQLContainerQuery shared] containerMapWithSummary:&summary];
+        [self log:@"    枚举：%@", summary ?: @"失败"];
+
+        if (map.count) {
+            NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
+            NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+            NSMutableArray<NSString *> *noIdentifier = [NSMutableArray array];
+
+            for (NSString *p in map) {
+                NSString *bid = map[p];
+                if (!bid.length) {
+                    [noIdentifier addObject:p];
+                    continue;
+                }
+                WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
+                if (!t) continue;
+                if ([seenPaths containsObject:p]) continue;
+                [seenPaths addObject:p];
+                [hits addObject:@{ @"path": p, @"bundle": bid, @"target": t.name }];
+            }
+
+            // 没拿到 identifier 的容器：用 xattr 兜底，限次数避免拖慢
+            NSUInteger tries = 0;
+            for (NSString *p in noIdentifier) {
+                if (tries++ >= 60) break;
+                NSString *bid = [self bundleIDForContainerPath:p];
+                if (!bid.length) continue;
+                WQLTarget *t = [WQLTargets matchBundleID:bid inTargets:targets fuzzy:NULL];
+                if (!t) continue;
+                if ([seenPaths containsObject:p]) continue;
+                [seenPaths addObject:p];
+                [hits addObject:@{ @"path": p, @"bundle": bid, @"target": t.name }];
+            }
+
+            [self log:@"    命中目标 %lu 个", (unsigned long)hits.count];
+            if (hits.count) {
+                [self log:@"    决策：使用容器查询（免 inode 扫描、免 CSStore 解析）"];
+                for (NSDictionary *hit in hits) {
+                    [self log:@"    ★ %@（%@）→ %@", hit[@"target"], hit[@"bundle"], hit[@"path"]];
+                }
+                // 回传样本仍要保留：用缓存或独立定位，失败也不影响采集
+                [self locateStoreSampleIfNeeded];
+                return hits;
+            }
+            [self log:@"    决策：容器查询未命中目标，回退 CSStore 索引"];
+        } else {
+            [self log:@"    决策：容器查询不可用，回退 CSStore 索引"];
+        }
+    }
+
+    return [self discoverContainersViaStore:targets];
 }
 
 /// 回传本轮索引里找到的 CSStore（诊断文本一起打包）。
@@ -1188,13 +1347,13 @@ static uint64_t WQLFNV1a(const char *s) {
         }
     };
 
-    // 先走索引：拿到全部目标就不用再跑 inode 暴破
+    // 智能发现：容器查询（最快）→ CSStore 索引 → 都没有才走 inode 暴破
     NSArray<NSDictionary *> *indexed = nil;
     if (self.forceBruteForce) {
         [self log:@"【调试】强制跳过索引，直接走暴破"];
         indexed = @[];
     } else {
-        indexed = [self discoverContainersViaStore:targets];
+        indexed = [self discoverContainersSmart:targets];
     }
 
     if (self.indexOnly) {

@@ -11,6 +11,7 @@ WQLApp_FILES = \
 	WQLAppDelegate.m \
 	WQLViewController.m \
 	WQLEscape.m \
+	WQLContainerQuery.m \
 	WQLLog.m \
 	WQLPathLeak.m \
 	WQLPathCache.m \

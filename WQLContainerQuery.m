@@ -192,7 +192,7 @@ static NSString *WQLNormalizeQueryPath(NSString *raw) {
                 if (setClass) setClass(query, 7);          // app group container
                 xpc_object_t ident = xpc_string_create(gid.UTF8String);
                 setGroups(query, ident);
-                if (ident) xpc_release(ident);
+                // ARC 下 xpc_release 会被当成 -release 拦截；query 释放后由系统回收
                 if (setPart) setPart(query, 3);            // Library/Caches
                 if (setFlags) {
                     setFlags(query, alt ? 0x0000000800000000ULL : 0x0000008000000000ULL);

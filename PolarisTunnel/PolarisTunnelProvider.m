@@ -133,8 +133,9 @@ static BOOL polaris_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
                                                       subnetMasks:@[@"255.255.0.0"]];
     v4.includedRoutes = @[[NEIPv4Route defaultRoute]];
     // 服务器自身必须绕过隧道，否则会形成回环
-    v4.excludedRoutes = @[[NEIPv4Route routeWithDestinationAddress:server
-                                             destinationSubnetMask:@"255.255.255.255"]];
+    NEIPv4Route *bypass = [[NEIPv4Route alloc] initWithDestinationAddress:server
+                                                     destinationSubnetMask:@"255.255.255.255"];
+    v4.excludedRoutes = @[bypass];
 
     NEPacketTunnelNetworkSettings *settings =
         [[NEPacketTunnelNetworkSettings alloc] initWithTunnelRemoteAddress:server];

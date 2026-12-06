@@ -19,6 +19,8 @@
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <string.h>
@@ -80,6 +82,26 @@ static BOOL polaris_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     return diff == 0;
 }
 
+/// 找物理网卡（en*）的 ifindex，用于把隧道自身的 UDP 套接字钉在物理链路上，
+/// 避免「隧道起来后，服务器地址也被路由进隧道」造成回环。
+static uint32_t polaris_primary_ifindex(void) {
+    struct ifaddrs *ifa0 = NULL;
+    if (getifaddrs(&ifa0) != 0) return 0;
+    uint32_t best = 0;
+    for (struct ifaddrs *ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        const char *n = ifa->ifa_name;
+        if (strncmp(n, "utun", 4) == 0 || strncmp(n, "ipsec", 5) == 0) continue;
+        uint32_t idx = if_nametoindex(n);
+        if (!idx) continue;
+        if (strncmp(n, "en", 2) == 0) { best = idx; break; }   // 优先 en0/en1
+        if (!best) best = idx;
+    }
+    freeifaddrs(ifa0);
+    return best;
+}
+
 #pragma mark - 隧道
 
 @interface PolarisTunnelProvider : NEPacketTunnelProvider
@@ -132,10 +154,8 @@ static BOOL polaris_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     NEIPv4Settings *v4 = [[NEIPv4Settings alloc] initWithAddresses:@[tunIP]
                                                       subnetMasks:@[@"255.255.0.0"]];
     v4.includedRoutes = @[[NEIPv4Route defaultRoute]];
-    // 服务器自身必须绕过隧道，否则会形成回环
-    NEIPv4Route *bypass = [[NEIPv4Route alloc] initWithDestinationAddress:server
-                                                     destinationSubnetMask:@"255.255.255.255"];
-    v4.excludedRoutes = @[bypass];
+    // 注意：NEIPv4Route 在公开 SDK 里没有自定义路由的构造方法，无法加 excludedRoutes。
+    // 服务器自身绕行改为在 openSocket 里用 IP_BOUND_IF 绑定物理网卡解决。
 
     NEPacketTunnelNetworkSettings *settings =
         [[NEPacketTunnelNetworkSettings alloc] initWithTunnelRemoteAddress:server];
@@ -189,6 +209,12 @@ static BOOL polaris_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     if (fd < 0) {
         return [NSError errorWithDomain:@"Polaris" code:3
                                 userInfo:@{NSLocalizedDescriptionKey: @"无法创建 UDP 套接字"}];
+    }
+
+    // 关键：隧道起来后 0.0.0.0/0 会把服务器地址也路由进隧道，必须把套接字钉在物理网卡上
+    uint32_t ifindex = polaris_primary_ifindex();
+    if (ifindex > 0) {
+        setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
     }
 
     struct sockaddr_in addr;

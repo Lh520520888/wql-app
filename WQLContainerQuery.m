@@ -3,6 +3,7 @@
 
 typedef void *(*wql_cq_create_fn)(void);
 typedef void (*wql_cq_set_u64_fn)(void *query, uint64_t value);
+typedef void (*wql_cq_set_ids_fn)(void *query, CFArrayRef identifiers);
 typedef void (*wql_cq_iterate_fn)(void *query, bool (^callback)(void *object));
 typedef void (*wql_cq_free_fn)(void *query);
 typedef const char *(*wql_co_path_fn)(void *object);
@@ -139,6 +140,84 @@ static NSString *WQLNormalizeQueryPath(NSString *raw) {
                     (unsigned long)apps, (unsigned long)groups, (unsigned long)plugins];
     }
     return map;
+}
+
+/// 已知 group id → 容器路径。iOS 27 上 Telegram 的 group metadata 读不到，
+/// CSStore 字符串池里也没有可解析的 bid→path，只能直接问 containermanagerd。
+- (NSDictionary<NSString *, NSString *> *)containerPathsForGroupIdentifiers:
+    (NSArray<NSString *> *)identifiers {
+    if (!identifiers.count) return @{};
+
+    static void *lib;
+    static wql_cq_create_fn create;
+    static wql_cq_iterate_fn iterate;
+    static wql_cq_free_fn freeQuery;
+    static wql_co_path_fn getPath;
+    static wql_co_id_fn getIdentifier;
+    static wql_cq_set_ids_fn setGroupIDs;
+    static wql_cq_set_ids_fn setIDs;
+    static dispatch_once_t once;
+
+    dispatch_once(&once, ^{
+        lib = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        create = (wql_cq_create_fn)dlsym(lib, "container_query_create");
+        iterate = (wql_cq_iterate_fn)dlsym(lib, "container_query_iterate_results_sync");
+        freeQuery = (wql_cq_free_fn)dlsym(lib, "container_query_free");
+        getPath = (wql_co_path_fn)dlsym(lib, "container_object_get_path");
+        getIdentifier = (wql_co_id_fn)dlsym(lib, "container_object_get_identifier");
+        if (!getIdentifier) {
+            getIdentifier = (wql_co_id_fn)dlsym(lib, "container_result_get_identifier");
+        }
+        setGroupIDs = (wql_cq_set_ids_fn)dlsym(lib, "container_query_set_group_identifiers");
+        setIDs = (wql_cq_set_ids_fn)dlsym(lib, "container_query_set_identifiers");
+    });
+
+    if (!lib || !create || !iterate || !freeQuery || !getPath) return @{};
+
+    NSMutableArray<NSString *> *vals = [NSMutableArray array];
+    for (NSString *s in identifiers) {
+        if (s.length && ![vals containsObject:s]) [vals addObject:s];
+    }
+    if (!vals.count) return @{};
+
+    CFArrayRef arr = (__bridge CFArrayRef)vals;
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+
+    // 先按 group identifier 查；部分版本只认 set_identifiers，再补一轮
+    for (int mode = 0; mode < 2; mode++) {
+        wql_cq_set_ids_fn setter = (mode == 0) ? setGroupIDs : setIDs;
+        if (!setter) continue;
+
+        void *query = create();
+        if (!query) continue;
+
+        @try {
+            setter(query, arr);
+            iterate(query, ^bool(void *object) {
+                if (!object) return true;
+                const char *cp = getPath(object);
+                if (!cp || !cp[0]) return true;
+
+                NSString *p = WQLNormalizeQueryPath([NSString stringWithUTF8String:cp]);
+                if (!p.length) return true;
+
+                const char *ci = getIdentifier ? getIdentifier(object) : NULL;
+                if (ci && ci[0]) {
+                    NSString *ident = [NSString stringWithUTF8String:ci];
+                    if (ident.length) out[p] = ident;
+                }
+                return true;
+            });
+        } @catch (NSException *exception) {
+            if (self.verboseLogging) {
+                NSLog(@"[wql] identifier query mode %d: %@", mode, exception.reason);
+            }
+        }
+        freeQuery(query);
+    }
+
+    return out;
 }
 
 @end

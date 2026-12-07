@@ -199,6 +199,124 @@ static BOOL WQLIsDataContainerPath(NSString *s) {
     return NO;
 }
 
+// MARK: - LaunchServices 内嵌 group plist（参考 WQFiles 的 wq_ls_group_ids_from_store）
+//
+// iOS 27 上分组容器的 metadata / identity 读不到、MCM 查询也为空，
+// 但 LaunchServices 库里嵌着一份 bplist00，内容就是 {group id: AppGroup 路径}。
+// 只要在 AppGroup 路径附近 16KB 内找到 bplist00 头，按 trailer 校验长度后解析即可。
+
+static uint64_t WQLBE(const uint8_t *p, NSUInteger n) {
+    uint64_t v = 0;
+    for (NSUInteger i = 0; i < n; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+/// 从 start 开始找二进制 plist 的精确长度（trailer 必须正好落在长度末尾）
+static NSUInteger WQLBplistLength(const uint8_t *start, const uint8_t *end,
+                                  NSUInteger minimum, NSUInteger limit) {
+    NSUInteger available = (NSUInteger)(end - start);
+    NSUInteger max = MIN(available, limit);
+    for (NSUInteger length = MAX(minimum, (NSUInteger)40); length <= max; length++) {
+        const uint8_t *t = start + length - 32;
+        if (t[0] | t[1] | t[2] | t[3] | t[4]) continue;
+        uint8_t offsetSize = t[6], refSize = t[7];
+        if (offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8) continue;
+        uint64_t objects = WQLBE(t + 8, 8), top = WQLBE(t + 16, 8), table = WQLBE(t + 24, 8);
+        if (objects == 0 || objects > 100000 || top >= objects || table < 8) continue;
+        if (table + objects * offsetSize + 32 != length) continue;
+        return length;
+    }
+    return 0;
+}
+
+static NSString *WQLGroupKeyPath(NSString *path) {
+    if (![path isKindOfClass:[NSString class]]) return nil;
+    NSString *p = path;
+    if ([p hasPrefix:@"/var/"]) p = [@"/private" stringByAppendingString:p];
+    while (p.length > 1 && [p hasSuffix:@"/"]) p = [p substringToIndex:p.length - 1];
+    NSString *root = @"/private/var/mobile/Containers/Shared/AppGroup/";
+    if (![p hasPrefix:root]) return nil;
+    NSString *uuid = [p substringFromIndex:root.length];
+    if (uuid.length != 36 || ![[NSUUID alloc] initWithUUIDString:uuid]) return nil;
+    return [root stringByAppendingString:uuid.uppercaseString];
+}
+
+static BOOL WQLGroupIDPlausible(NSString *ident) {
+    if (![ident isKindOfClass:[NSString class]]) return NO;
+    if (ident.length < 3 || ident.length > 255) return NO;
+    if ([ident hasPrefix:@"."] || [ident hasSuffix:@"."] || [ident containsString:@"/"]) return NO;
+    return [ident containsString:@"."];
+}
+
+static void WQLCollectGroupPairs(id object,
+                                 NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byPath,
+                                 NSUInteger depth) {
+    if (depth > 6) return;
+    if ([object isKindOfClass:[NSDictionary class]]) {
+        [(NSDictionary *)object enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+            NSString *path = WQLGroupKeyPath(value);
+            if (path && WQLGroupIDPlausible(key)) {
+                NSMutableSet *ids = byPath[path];
+                if (!ids) { ids = [NSMutableSet set]; byPath[path] = ids; }
+                [ids addObject:key];
+            } else {
+                WQLCollectGroupPairs(value, byPath, depth + 1);
+            }
+        }];
+    } else if ([object isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)object) WQLCollectGroupPairs(item, byPath, depth + 1);
+    }
+}
+
+/// 返回 {AppGroup 路径: group id}，只保留「一个路径只对应一个 id」的确定映射
+static NSDictionary<NSString *, NSString *> *WQLGroupIDsFromCSStore(NSData *data) {
+    if (data.length < 64) return @{};
+    static const char needle[] = "/mobile/Containers/Shared/AppGroup/";
+    static const char magic[] = "bplist00";
+    const uint8_t *bytes = data.bytes;
+    const uint8_t *cursor = bytes;
+    const uint8_t *end = bytes + data.length;
+    NSMutableIndexSet *parsed = [NSMutableIndexSet indexSet];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byPath = [NSMutableDictionary dictionary];
+
+    while (cursor < end) {
+        const uint8_t *hit = memmem(cursor, (size_t)(end - cursor), needle, sizeof(needle) - 1);
+        if (!hit) break;
+        cursor = hit + sizeof(needle) - 1;
+
+        const uint8_t *from = hit - MIN((size_t)(hit - bytes), (size_t)16384);
+        const uint8_t *start = NULL;
+        for (const uint8_t *p = hit - (sizeof(magic) - 1); p >= from; p--) {
+            if (memcmp(p, magic, sizeof(magic) - 1) == 0) { start = p; break; }
+            if (p == bytes) break;
+        }
+        if (!start) continue;
+
+        NSUInteger offset = (NSUInteger)(start - bytes);
+        if ([parsed containsIndex:offset]) continue;
+        [parsed addIndex:offset];
+
+        NSUInteger minimum = (NSUInteger)(hit - start) + sizeof(needle);
+        for (int attempt = 0; attempt < 8; attempt++) {
+            NSUInteger length = WQLBplistLength(start, end, minimum, 65536);
+            if (!length) break;
+            NSData *slice = [NSData dataWithBytesNoCopy:(void *)start length:length freeWhenDone:NO];
+            id plist = [NSPropertyListSerialization propertyListWithData:slice
+                                                                 options:0
+                                                                  format:NULL
+                                                                   error:NULL];
+            if (plist) { WQLCollectGroupPairs(plist, byPath, 0); break; }
+            minimum = length + 1;
+        }
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
+    for (NSString *path in byPath) {
+        if (byPath[path].count == 1) result[path] = byPath[path].anyObject;
+    }
+    return result;
+}
+
 /// 建「字符串 id → 明文」表。CSStore 的字符串池是 [u32 sid][u32 len][bytes]，
 /// sid << 2 就是记录里引用的偏移值。只收纯 ASCII（bundleId / 容器路径都是 ASCII），
 /// 顺带按 4 字节对齐规则校验尾部补零，过滤掉误命中的二进制块。
@@ -970,6 +1088,28 @@ static uint64_t WQLFNV1a(const char *s) {
             }
             [self log:@"    路径命中：可逃逸 %lu/%lu，命中钱包 %lu 个",
                   (unsigned long)escaped, (unsigned long)paths.count, (unsigned long)matched];
+
+            // 27.x 专用：LaunchServices 库里嵌的 bplist 直接给出 {group id: 路径}，
+            // 不依赖 metadata / MCM；这就是鸿运包能拿到 group 的那一层。
+            NSDictionary<NSString *, NSString *> *groupPairs = WQLGroupIDsFromCSStore(data);
+            NSUInteger groupAdded = 0;
+            for (NSString *gp in groupPairs) {
+                NSString *gid = groupPairs[gp];
+                WQLTarget *gt = [WQLTargets matchGroupBundleID:gid inTargets:targets];
+                if (!gt) continue;
+                BOOL dup = NO;
+                for (NSDictionary *h in hits) {
+                    if ([h[@"path"] isEqualToString:gp]) { dup = YES; break; }
+                }
+                if (dup) continue;
+                [hits addObject:@{ @"path": gp, @"bundle": gid, @"target": gt.name }];
+                [self log:@"    ★ %@（%@）→ %@（group bplist）", gt.name, gid, gp];
+                groupAdded++;
+            }
+            if (groupPairs.count) {
+                [self log:@"    group bplist：%lu 条映射，补到 %lu 条目标容器",
+                      (unsigned long)groupPairs.count, (unsigned long)groupAdded];
+            }
 
             // 回传样本：取容器路径最多的那份 store（SystemDataOnly 那份通常一条都没有）
             if (paths.count > dumpPaths) {

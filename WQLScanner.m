@@ -2228,7 +2228,8 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
         NSString *low = rel.lastPathComponent.lowercaseString;
         BOOL hit = [names containsObject:low];
-        if (!hit && [low hasPrefix:@"account-"]) hit = YES;   // Telegram 多账号目录
+        // account-* 不再整目录命中：Telegram 只留 accounts-metadata/db，
+        // 消息库在 account-*/postbox/db，整目录会把聊天记录一起带进来。
         if (!hit) {
             // 清单里写的是目录名（keystore / walletsV2 / persistStore）时按路径段匹配
             for (NSString *seg in rel.pathComponents) {

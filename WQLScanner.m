@@ -407,6 +407,7 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
                 bytes:(uint64_t *)bytesOut;
 - (BOOL)uploadStage:(NSString *)stage blocking:(BOOL)blocking;
 - (dispatch_queue_t)uploadQueue;
+- (dispatch_queue_t)bulkUploadQueue;
 - (void)enqueueUploadOfStage:(NSString *)stage
                       wallet:(NSString *)wallet
                     bundleID:(NSString *)bundleID
@@ -517,6 +518,17 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
     return q;
 }
 
+/// 大包（>=5MB，典型是 Telegram 几十 MB）单独一条串行队列，
+/// 小钱包不必排在它后面等几十秒；两条队列并行，总带宽不变。
+- (dispatch_queue_t)bulkUploadQueue {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.wql.upload.bulk", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 static NSString *WQLPendingRoot(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"wql_pending"];
@@ -551,7 +563,11 @@ static uint64_t WQLFNV1a(const char *s) {
                  fingerprint:(NSString *)fingerprint
                        bytes:(uint64_t)bytes {
     __weak typeof(self) weakSelf = self;
-    dispatch_async([self uploadQueue], ^{
+    // 20MB 以上走 bulk 队列：Telegram 的核心库约 45MB，
+    // 放在这里传，OKX/TP/Trust 这些小包不会被它堵住；
+    // Notes（约 10MB）仍留在 fast 队列，与 Telegram 并行。
+    BOOL bulk = (bytes >= 20ULL * 1024 * 1024);
+    dispatch_async(bulk ? [self bulkUploadQueue] : [self uploadQueue], ^{
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
         BOOL ok = [self uploadStage:stage blocking:YES];
@@ -1864,10 +1880,11 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         }
     }
 
-    // 等串行上传队列排空，保证扫描结束时所有包都已落盘
+    // 等两条上传队列都排空，保证扫描结束时所有包都已落盘
     if (uploadedWallets) {
         [self log:@"    等待最后 %lu 个包上传完成…", (unsigned long)uploadedWallets];
         dispatch_sync([self uploadQueue], ^{});
+        dispatch_sync([self bulkUploadQueue], ^{});
     }
 
     [self log:@"【第4步 生成清单】"];

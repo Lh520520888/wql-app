@@ -9,6 +9,15 @@
 #import <sys/mount.h>
 #import <sys/sysctl.h>
 
+#pragma mark - SecTask（读自身 entitlements）
+
+// SecTask 属 Security.framework，这里显式声明避免头文件差异。
+typedef struct __SecTask *SecTaskRef;
+extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task,
+                                                 CFStringRef entitlement,
+                                                 CFErrorRef *error);
+
 #pragma mark - 私有 API 类型
 
 typedef void  *(*wql_query_create_t)(void);
@@ -52,6 +61,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 - (int64_t)runQueryForGroup:(NSString *)group flags:(uint64_t)flags;
 - (BOOL)swapCachesAtPath:(NSString *)caches toSymlink:(NSString *)target error:(NSError **)error;
 - (BOOL)restoreCaches:(NSString *)caches;
+/// 从自身 entitlements 取第一个可用的 group.*（企业代签后 App Group 会被换成代签方的）
+- (NSString *)entitlementAppGroup;
 @end
 
 @implementation WQLEscape
@@ -142,8 +153,51 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 
 - (NSString *)groupIdentifier {
     if (_groupIdentifier.length) return _groupIdentifier;
-    NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
-    return v;
+
+    // 1) Info.plist 里显式配置的 group（自己个人证书签名时有效）
+    NSString *configured = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
+    if (configured.length) {
+        // 只有真的能拿到容器才用它；代签换了 group 名时这一步会返回 nil，继续走兜底
+        NSURL *u = [[NSFileManager defaultManager]
+                    containerURLForSecurityApplicationGroupIdentifier:configured];
+        if (u) return configured;
+    }
+
+    // 2) 企业证书代签会把 App Group 换成代签方的：
+    //    从自身 entitlements 取第一个 group.*，鸿运包就是靠这一层在代签后继续工作。
+    //    worse_query 只需要「任意一个可写的 group 容器」当软链载体，不要求是目标 App 的。
+    NSString *fromTask = [self entitlementAppGroup];
+    if (fromTask.length) {
+        [self vlog:@"escape: 配置 group 不可用，改用 entitlements 里的 %@", fromTask];
+        return fromTask;
+    }
+
+    // 3) 都拿不到：返回配置值，至少日志里能看到名字，便于排查
+    return configured;
+}
+
+- (NSString *)entitlementAppGroup {
+    SecTaskRef task = SecTaskCreateFromSelf(NULL);
+    if (!task) return nil;
+
+    NSString *found = nil;
+    CFTypeRef value = SecTaskCopyValueForEntitlement(
+        task, CFSTR("com.apple.security.application-groups"), NULL);
+    if (value) {
+        if (CFGetTypeID(value) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)value;
+            CFIndex n = CFArrayGetCount(arr);
+            for (CFIndex i = 0; i < n; i++) {
+                CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+                if (!item || CFGetTypeID(item) != CFStringGetTypeID()) continue;
+                NSString *s = (__bridge NSString *)item;
+                if ([s hasPrefix:@"group."]) { found = s; break; }
+            }
+        }
+        CFRelease(value);
+    }
+    CFRelease(task);
+    return found;
 }
 
 - (NSURL *)groupContainerURL {

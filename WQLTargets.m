@@ -245,17 +245,16 @@
                                         @"org.telegram.messenger"]
                              fuzzyIDs:@[]
                                 paths:@[@"Documents/accounts-metadata/db",
-                                        @"Documents/postbox/db",
                                         @"Documents/telegram-data/accounts-metadata/db"]
                       wholeContainer:NO];
     // Telegram 的账号索引和共享数据会落在 App Group 里，三个 group 一起收
     telegram.groupBundleIDs = @[@"group.ph.telegra.Telegraph",
                                 @"group.org.telegram.Telegram-iOS",
                                 @"group.org.telegram.telegramx"];
-    // 只要账号/消息库（db_sqlite + wal/shm）；媒体、通话日志、cache-storage 全部不要。
-    // 带 "/" 的项按路径后缀匹配，正好命中 account-*/postbox/db 和
-    // telegram-data/accounts-metadata/db，不会再整目录吞进 media。
-    telegram.whitelistNames = @[@"postbox/db", @"accounts-metadata/db",
+    // 方案 1：只保留账号身份（accounts-metadata/db + wal），
+    // 不要 account-*/postbox/db 消息库，也不碰 media/calls/cache-storage。
+    // 带 "/" 的项按路径后缀匹配，正好命中 telegram-data/accounts-metadata/db。
+    telegram.whitelistNames = @[@"accounts-metadata/db",
                                 @"auth_extract.sqlite", @"lockState.json", @".tempkey"];
     telegram.maxBytes = 96ULL * 1024 * 1024;
     // Telegram 容器里主要是 WebKit / CloudKit / 图片缓存，固定路径和白名单全空时

@@ -55,14 +55,21 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 
 @interface WQLEscape ()
 @property (nonatomic, strong) NSRecursiveLock *lock;
+/// 本会话里验证失败（容器不存在 / 建软链失败）的 group，后续直接跳过
+@property (nonatomic, strong) NSMutableSet<NSString *> *badGroups;
+/// 已确认可用的 group，选定后不再逐个探测
+@property (nonatomic, copy) NSString *activeGroup;
 - (void)vlog:(NSString *)fmt, ...;
 - (uint64_t)preferredFlag;
 - (NSString *)deviceModel;
 - (int64_t)runQueryForGroup:(NSString *)group flags:(uint64_t)flags;
 - (BOOL)swapCachesAtPath:(NSString *)caches toSymlink:(NSString *)target error:(NSError **)error;
 - (BOOL)restoreCaches:(NSString *)caches;
-/// 从自身 entitlements 取第一个可用的 group.*（企业代签后 App Group 会被换成代签方的）
-- (NSString *)entitlementAppGroup;
+/// entitlement 里全部 group.*（企业代签后这里是代签方的 group）
+- (NSArray<NSString *> *)entitlementAppGroups;
+/// 候选载体：强制指定 → Info.plist → entitlements，按顺序去重
+- (NSArray<NSString *> *)candidateGroups;
+- (NSURL *)containerURLForGroup:(NSString *)group;
 @end
 
 @implementation WQLEscape
@@ -73,6 +80,7 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
     dispatch_once(&once, ^{
         s = [WQLEscape new];
         s.lock = [NSRecursiveLock new];
+        s.badGroups = [NSMutableSet set];
     });
     return s;
 }
@@ -152,35 +160,18 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 }
 
 - (NSString *)groupIdentifier {
-    if (_groupIdentifier.length) return _groupIdentifier;
-
-    // 1) Info.plist 里显式配置的 group（自己个人证书签名时有效）
-    NSString *configured = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
-    if (configured.length) {
-        // 只有真的能拿到容器才用它；代签换了 group 名时这一步会返回 nil，继续走兜底
-        NSURL *u = [[NSFileManager defaultManager]
-                    containerURLForSecurityApplicationGroupIdentifier:configured];
-        if (u) return configured;
-    }
-
-    // 2) 企业证书代签会把 App Group 换成代签方的：
-    //    从自身 entitlements 取第一个 group.*，鸿运包就是靠这一层在代签后继续工作。
-    //    worse_query 只需要「任意一个可写的 group 容器」当软链载体，不要求是目标 App 的。
-    NSString *fromTask = [self entitlementAppGroup];
-    if (fromTask.length) {
-        [self vlog:@"escape: 配置 group 不可用，改用 entitlements 里的 %@", fromTask];
-        return fromTask;
-    }
-
-    // 3) 都拿不到：返回配置值，至少日志里能看到名字，便于排查
-    return configured;
+    // 已经验证出可用 group 时直接用；否则返回第一个候选（仅用于日志/诊断）
+    if (self.activeGroup.length) return self.activeGroup;
+    NSArray<NSString *> *c = [self candidateGroups];
+    return c.count ? c.firstObject : nil;
 }
 
-- (NSString *)entitlementAppGroup {
+/// entitlement 里全部 group.*（企业代签后这里是代签方的 group）
+- (NSArray<NSString *> *)entitlementAppGroups {
     SecTaskRef task = SecTaskCreateFromSelf(NULL);
-    if (!task) return nil;
+    if (!task) return @[];
 
-    NSString *found = nil;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
     CFTypeRef value = SecTaskCopyValueForEntitlement(
         task, CFSTR("com.apple.security.application-groups"), NULL);
     if (value) {
@@ -191,13 +182,35 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
                 CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
                 if (!item || CFGetTypeID(item) != CFStringGetTypeID()) continue;
                 NSString *s = (__bridge NSString *)item;
-                if ([s hasPrefix:@"group."]) { found = s; break; }
+                if ([s hasPrefix:@"group."] && ![out containsObject:s]) [out addObject:s];
             }
         }
         CFRelease(value);
     }
     CFRelease(task);
-    return found;
+    return out;
+}
+
+/// 候选载体：强制指定 → Info.plist → entitlements，按顺序去重。
+/// 代签方可能给多个 group，不能盲选第一个：有的 group 只是授权、
+/// 容器没初始化，建不了 Library/Caches 软链，要逐个试。
+- (NSArray<NSString *> *)candidateGroups {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    if (_groupIdentifier.length) [out addObject:_groupIdentifier];
+
+    NSString *cfg = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
+    if (cfg.length && ![out containsObject:cfg]) [out addObject:cfg];
+
+    for (NSString *g in [self entitlementAppGroups]) {
+        if (![out containsObject:g]) [out addObject:g];
+    }
+    return out;
+}
+
+- (NSURL *)containerURLForGroup:(NSString *)group {
+    if (!group.length) return nil;
+    return [[NSFileManager defaultManager]
+            containerURLForSecurityApplicationGroupIdentifier:group];
 }
 
 - (NSURL *)groupContainerURL {
@@ -281,51 +294,94 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         target = [target substringToIndex:target.length - 1];
     }
 
-    NSString *group = self.groupIdentifier;
-    if (!group.length) {
-        if (error) *error = @"未配置 App Group";
+    NSArray<NSString *> *candidates = [self candidateGroups];
+    if (!candidates.count) {
+        if (error) *error = @"未配置 App Group（entitlements 里也没有 group.*）";
         return WQLStatusNoGroup;
     }
-    NSURL *root = [self groupContainerURL];
-    if (!root) {
-        if (error) *error = [NSString stringWithFormat:
-                             @"App Group 容器不存在: %@（描述文件没带这个 group）", group];
-        return WQLStatusNoGroup;
-    }
-    NSString *caches = [[root URLByAppendingPathComponent:@"Library/Caches"] path];
-    [self vlog:@"escape: target=%@ group=%@ groupRoot=%@", target, group, root.path];
 
-    [self.lock lock];
+    // 逐个探测：代签方可能给多个 group，只有能建 Library/Caches 软链的那个才能当载体。
+    // 失败（容器不存在 / 建软链失败）就拉黑并试下一个；成功后记住，后续直接复用。
+    int64_t lastStatus = WQLStatusNoGroup;
+    NSString *lastErr = nil;
+    NSInteger idx = 0;
+    for (NSString *group in candidates) {
+        idx++;
+        if ([self.badGroups containsObject:group]) continue;
 
-    NSError *symErr = nil;
-    if (![self swapCachesAtPath:caches toSymlink:target error:&symErr]) {
+        NSURL *root = [self containerURLForGroup:group];
+        if (!root) {
+            [self.badGroups addObject:group];
+            lastErr = [NSString stringWithFormat:@"App Group 容器不存在: %@", group];
+            [self vlog:@"escape: 跳过 %@（候选 %ld/%lu，容器不存在）",
+                  group, (long)idx, (unsigned long)candidates.count];
+            continue;
+        }
+
+        NSString *caches = [[root URLByAppendingPathComponent:@"Library/Caches"] path];
+        [self vlog:@"escape: target=%@ group=%@ root=%@", target, group, root.path];
+
+        [self.lock lock];
+
+        NSError *symErr = nil;
+        if (![self swapCachesAtPath:caches toSymlink:target error:&symErr]) {
+            [self restoreCaches:caches];
+            [self.lock unlock];
+            [self.badGroups addObject:group];
+            lastStatus = WQLStatusSymlinkFailed;
+            lastErr = [NSString stringWithFormat:@"建符号链接失败: %@",
+                       symErr.localizedDescription ?: @"unknown"];
+            [self vlog:@"escape: 跳过 %@（候选 %ld，建软链失败：%@）",
+                  group, (long)idx, symErr.localizedDescription ?: @"?"];
+            continue;
+        }
+
+        uint64_t first = [self preferredFlag];
+        uint64_t second = (first == kFlagAlt) ? kFlagDefault : kFlagAlt;
+
+        int64_t handle = [self runQueryForGroup:group flags:first];
+        [self vlog:@"escape: %@ flags=0x%llx → %lld",
+              group, (unsigned long long)first, (long long)handle];
+        if (handle == WQLStatusQueryRejected || handle == WQLStatusTokenRefused) {
+            int64_t retry = [self runQueryForGroup:group flags:second];
+            [self vlog:@"escape: %@ flags=0x%llx → %lld",
+                  group, (unsigned long long)second, (long long)retry];
+            if (retry > 0) handle = retry;
+        }
+
         [self restoreCaches:caches];
         [self.lock unlock];
-        if (error) *error = [NSString stringWithFormat:@"建符号链接失败: %@",
-                             symErr.localizedDescription ?: @"unknown"];
-        return WQLStatusSymlinkFailed;
+
+        if (handle > 0) {
+            self.activeGroup = group;
+            [self vlog:@"escape: 使用 App Group %@（候选 %ld/%lu）",
+                  group, (long)idx, (unsigned long)candidates.count];
+            return handle;
+        }
+
+        lastStatus = handle;
+        lastErr = [NSString stringWithFormat:@"%@ (group=%@)", [self describeStatus:handle], group];
+        [self vlog:@"escape: 结果 %@ (target=%@ group=%@)",
+              [self describeStatus:handle], target, group];
+
+        // 建软链失败是「载体」问题，换下一个 group 还有机会；
+        // QueryRejected / TokenRefused 是「目标容器」问题，换哪个 group 当载体都一样，
+        // 直接收手，避免对每个 target 都把候选 group 全试一遍。
+        if (handle == WQLStatusSymlinkFailed) {
+            [self.badGroups addObject:group];
+            continue;
+        }
+        if (error) {
+            *error = [lastErr stringByAppendingFormat:@" (target=%@)", target];
+        }
+        return handle;
     }
 
-    uint64_t first = [self preferredFlag];
-    uint64_t second = (first == kFlagAlt) ? kFlagDefault : kFlagAlt;
-
-    int64_t handle = [self runQueryForGroup:group flags:first];
-    [self vlog:@"escape: flags=0x%llx → %lld", (unsigned long long)first, (long long)handle];
-    if (handle == WQLStatusQueryRejected || handle == WQLStatusTokenRefused) {
-        int64_t retry = [self runQueryForGroup:group flags:second];
-        [self vlog:@"escape: flags=0x%llx → %lld", (unsigned long long)second, (long long)retry];
-        if (retry > 0) handle = retry;
+    if (error) {
+        *error = lastErr ? [lastErr stringByAppendingFormat:@" (target=%@)", target]
+                         : @"所有候选 App Group 都不可用";
     }
-
-    [self restoreCaches:caches];
-    [self.lock unlock];
-
-    [self vlog:@"escape: 结果 %@ (target=%@)", [self describeStatus:handle], target];
-
-    if (handle < 0 && error) {
-        *error = [NSString stringWithFormat:@"%@ (target=%@)", [self describeStatus:handle], target];
-    }
-    return handle;
+    return lastStatus;
 }
 
 - (int64_t)runQueryForGroup:(NSString *)group flags:(uint64_t)flags {

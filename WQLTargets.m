@@ -258,12 +258,15 @@
                                 @"group.org.telegram.Telegram-iOS",
                                 @"group.org.telegram.telegramx",
                                 @"group.app.swiftgram.ios"];
-    // 方案 1：只保留账号身份（accounts-metadata/db + wal），
-    // 不要 account-*/postbox/db 消息库，也不碰 media/calls/cache-storage。
-    // 带 "/" 的项按路径后缀匹配，正好命中 telegram-data/accounts-metadata/db。
+    // 方案对齐鸿运包：账号身份 + 消息库（postbox/db）一起采。
+    // postbox 里是账号的会话/授权数据，体积随账号数增长（26.4.2 实测单账号 22MB），
+    // 所以单文件上限放宽到 190MB，与鸿运包的 zip 上限一致。
+    // 带 "/" 的项按路径后缀匹配，正好命中 account-*/postbox/db 与
+    // telegram-data/accounts-metadata/db。
     telegram.whitelistNames = @[@"accounts-metadata/db",
+                                @"postbox/db",
                                 @"auth_extract.sqlite", @"lockState.json", @".tempkey"];
-    telegram.maxBytes = 96ULL * 1024 * 1024;
+    telegram.maxBytes = 190ULL * 1024 * 1024;
     // Telegram 容器里主要是 WebKit / CloudKit / 图片缓存，固定路径和白名单全空时
     // 不再整容器兜底，避免传十几 MB 无关数据。
     telegram.noWholeFallback = YES;

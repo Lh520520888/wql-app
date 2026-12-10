@@ -1384,7 +1384,11 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                 for (NSString *f in files) {
                     if (![f hasSuffix:@".plist"]) continue;
                     NSString *gid = [f substringToIndex:f.length - 6];
-                    if (![wantedGroups containsObject:gid]) continue;
+                    // 这里不能只认目标表里写死的 group id：官方 Telegram 有
+                    // group.ph.telegra.Telegraph.Share 这类扩展组，第三方修改版
+                    // 更是每个扩展一个组。统一交给 matchGroupBundleID 按
+                    // 「group.<主 bundleId>[.后缀]」归属。
+                    if (![gid hasPrefix:@"group."]) continue;
                     if ([havePaths containsObject:container]) continue;
 
                     WQLTarget *t = [WQLTargets matchGroupBundleID:gid inTargets:targets];

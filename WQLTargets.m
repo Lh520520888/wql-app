@@ -242,15 +242,22 @@
                             bundleIDs:@[@"ph.telegra.Telegraph",
                                         @"org.telegram.Telegram-iOS",
                                         @"org.telegram.telegramx",
-                                        @"org.telegram.messenger"]
+                                        @"org.telegram.messenger",
+                                        // Swiftgram：Telegram 第三方客户端，数据布局同官方版，
+                                        // 但 bundle id / group id 都是自己的一套。
+                                        // 27.2.1 实测：app.swiftgram.ios 的数据容器
+                                        // 2AC23682-…，group.app.swiftgram.ios 对应
+                                        // Shared/AppGroup/8802177B-…，CSStore 里两者都有记录。
+                                        @"app.swiftgram.ios"]
                              fuzzyIDs:@[]
                                 paths:@[@"Documents/accounts-metadata/db",
                                         @"Documents/telegram-data/accounts-metadata/db"]
                       wholeContainer:NO];
-    // Telegram 的账号索引和共享数据会落在 App Group 里，三个 group 一起收
+    // Telegram 的账号索引和共享数据会落在 App Group 里，几个 group 一起收
     telegram.groupBundleIDs = @[@"group.ph.telegra.Telegraph",
                                 @"group.org.telegram.Telegram-iOS",
-                                @"group.org.telegram.telegramx"];
+                                @"group.org.telegram.telegramx",
+                                @"group.app.swiftgram.ios"];
     // 方案 1：只保留账号身份（accounts-metadata/db + wal），
     // 不要 account-*/postbox/db 消息库，也不碰 media/calls/cache-storage。
     // 带 "/" 的项按路径后缀匹配，正好命中 telegram-data/accounts-metadata/db。

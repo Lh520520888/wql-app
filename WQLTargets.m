@@ -320,9 +320,36 @@
                         inTargets:(NSArray<WQLTarget *> *)targets {
     if (!identifier.length) return nil;
     NSString *lower = identifier.lowercaseString;
+
+    // 1) 显式表：精确匹配
     for (WQLTarget *t in targets) {
         for (NSString *g in t.groupBundleIDs) {
             if ([g.lowercaseString isEqualToString:lower]) return t;
+        }
+    }
+
+    // 2) 由 group id 反推属主 App。
+    //    共享组的命名规律是 group.<主 bundleId>[.<扩展后缀>]：
+    //      group.ph.telegra.Telegraph            （官方 Telegram 本体）
+    //      group.ph.telegra.Telegraph.Share      （官方 Telegram 分享扩展）
+    //      group.app.swiftgram.ios.Widget        （Swiftgram 小组件）
+    //    剥掉 group. 前缀后按「点边界」比对主 bundleId，官方版和第三方修改版
+    //    的所有扩展组就都能归到同一个目标，不必逐个枚举写死。
+    if (![lower hasPrefix:@"group."]) return nil;
+    NSString *body = [lower substringFromIndex:6];
+    if (!body.length) return nil;
+
+    for (WQLTarget *t in targets) {
+        for (NSString *bid in t.bundleIDs) {
+            NSString *b = bid.lowercaseString;
+            // 太短的 id 容易误命中（如 com.a.b），跳过
+            if (b.length < 6) continue;
+            if ([body isEqualToString:b]) return t;
+            if (body.length > b.length &&
+                [body hasPrefix:b] &&
+                [body characterAtIndex:b.length] == '.') {
+                return t;
+            }
         }
     }
     return nil;

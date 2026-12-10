@@ -160,9 +160,19 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 }
 
 - (NSString *)groupIdentifier {
-    // 已经验证出可用 group 时直接用；否则返回第一个候选（仅用于日志/诊断）
+    // 已经验证出可用 group 时直接用
     if (self.activeGroup.length) return self.activeGroup;
+    // 关键：不能只拿第一个候选去判断「有没有共享目录」。
+    // 自己签的包 Info.plist 写的是 group.com.jqkj.app，代签方的证书里是另一套
+    // group；只测第一个会直接判死，连后面的逐个探测都走不到。
+    // 这里按候选顺序找第一个「容器真实存在」的，并锁成 activeGroup。
     NSArray<NSString *> *c = [self candidateGroups];
+    for (NSString *g in c) {
+        if ([self containerURLForGroup:g]) {
+            self.activeGroup = g;
+            return g;
+        }
+    }
     return c.count ? c.firstObject : nil;
 }
 
@@ -191,19 +201,23 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
     return out;
 }
 
-/// 候选载体：强制指定 → Info.plist → entitlements，按顺序去重。
+/// 候选载体：强制指定 → entitlements → Info.plist，按顺序去重。
+/// entitlements 是「证书真正授权了什么」的地面真相，必须排在 Info.plist 前面：
+/// 自己签的包里两者一致；代签包里 Info.plist 的 group 通常没被授权，
+/// 放在前面只会白白浪费一次探测。
 /// 代签方可能给多个 group，不能盲选第一个：有的 group 只是授权、
 /// 容器没初始化，建不了 Library/Caches 软链，要逐个试。
 - (NSArray<NSString *> *)candidateGroups {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     if (_groupIdentifier.length) [out addObject:_groupIdentifier];
 
-    NSString *cfg = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
-    if (cfg.length && ![out containsObject:cfg]) [out addObject:cfg];
-
     for (NSString *g in [self entitlementAppGroups]) {
         if (![out containsObject:g]) [out addObject:g];
     }
+
+    NSString *cfg = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLAppGroup"];
+    if (cfg.length && ![out containsObject:cfg]) [out addObject:cfg];
+
     return out;
 }
 
@@ -233,6 +247,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         @"group": self.groupIdentifier ?: @"(未配置)",
         @"groupPath": root.path ?: @"(nil)",
         @"groupOK": @(root != nil),
+        @"groupCandidates": [self candidateGroups],
+        @"entitlementGroups": [self entitlementAppGroups],
         @"symbolsOK": @(symbols),
         @"symbolsError": err ?: @"",
         @"flagsFirst": [NSString stringWithFormat:@"0x%llx",

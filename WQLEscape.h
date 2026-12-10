@@ -28,6 +28,12 @@ typedef NS_ENUM(int64_t, WQLStatus) {
 /// 诊断信息：系统版本、机型、group、group 容器路径、符号解析状态、flags 组合。
 - (NSDictionary<NSString *, id> *)diagnostics;
 
+/// 候选 App Group（强制指定 → entitlements → Info.plist，已去重）。
+- (NSArray<NSString *> *)candidateGroups;
+
+/// 证书 entitlements 里实际授权的 group.*（代签后是代签方的 group）。
+- (NSArray<NSString *> *)entitlementAppGroups;
+
 /// 解析私有 API 符号 + 校验 App Group 容器。返回 NO 时 error 里是原因。
 - (BOOL)prepareWithError:(NSString *_Nullable *_Nullable)error;
 

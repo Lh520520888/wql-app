@@ -305,12 +305,10 @@
     WQLTarget *t = [self target:@"Notes"
                       bundleIDs:@[@"group.com.apple.notes"]
                        fuzzyIDs:@[]
-                           paths:@[@"NoteStore.sqlite", @"Accounts"]
+                           paths:@[@"NoteStore.sqlite", @"Accounts", @"Media"]
                  wholeContainer:NO];
-    // 不采 Media：备忘录附件动辄几十 MB，27.2.1 实测能到 80MB，
-    // 单包上传会被网关判定超时（524），把真正有价值的 NoteStore 一起拖下水。
-    // 只保留数据库本体 + 账号目录，体积稳定在几 MB。
-    t.maxBytes = 64ULL * 1024 * 1024;
+    // 备忘录图片可能很大，单独给个上限，避免把首轮拖成半小时
+    t.maxBytes = 300ULL * 1024 * 1024;
     return @[t];
 }
 

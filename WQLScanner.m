@@ -1479,13 +1479,24 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         return @[];
     }
     NSDictionary *diag = [[WQLEscape shared] diagnostics];
+    NSArray<NSString *> *cands = diag[@"groupCandidates"] ?: @[];
+    NSArray<NSString *> *ents = diag[@"entitlementGroups"] ?: @[];
     [self log:@"【第1步 环境检查】系统 %@   机型 %@", diag[@"os"], diag[@"device"]];
-    [self log:@"    共享目录：%@", diag[@"groupPath"]];
+    [self log:@"    共享目录：%@（使用 %@）", diag[@"groupPath"], diag[@"group"]];
+    [self log:@"    Group 候选：%@",
+          cands.count ? [cands componentsJoinedByString:@", "] : @"(空)"];
+    [self log:@"    证书 entitlements：%@",
+          ents.count ? [ents componentsJoinedByString:@", "] : @"(空)"];
     [self log:@"    取权限方式：%@，flags=%@",
           [diag[@"symbolsOK"] boolValue] ? @"内核接口可用" : @"接口缺失",
           diag[@"flagsFirst"]];
     if (![diag[@"groupOK"] boolValue]) {
-        [self log:@"    ⛔ 没有共享目录：签名没带 App Group，后面无法继续"];
+        if (!cands.count) {
+            [self log:@"    ⛔ 没有任何候选 App Group：签名既没授权 group，Info.plist 也没配"];
+        } else {
+            [self log:@"    ⛔ 候选 group 都取不到容器：%@", [cands componentsJoinedByString:@", "]];
+        }
+        [self log:@"    后面无法继续，请把整段日志发回"];
         return @[];
     }
     self.lastRunUsable = YES;

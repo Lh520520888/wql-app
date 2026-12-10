@@ -1748,10 +1748,32 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             if (!t) t = [WQLTargets matchGroupBundleID:primaryBid inTargets:targets];
             if (!t) { [[WQLEscape shared] releaseHandle:ph]; continue; }
 
+            // 同一个目标可能覆盖多个 App（官方 Telegram + Swiftgram 这类改版）。
+            // 此时不能拿「先命中的那个 bundle」当整包根目录，否则另一份的数据
+            // 会被挂到不相关的 bundle 名下，下游按目录名判断 App 就会认错。
+            // 改为用目标名做中性根目录：每个 App 各占一个子目录，
+            // App Group 统一放在 _groups/ 下，两份数据平级。
+            NSMutableSet<NSString *> *appBidSet = [NSMutableSet set];
+            for (NSDictionary *h in hits) {
+                if (![h[@"path"] containsString:@"/Data/Application/"]) continue;
+                NSString *b = h[@"bundle"];
+                if (b.length) [appBidSet addObject:b];
+            }
+            BOOL multiApp = (appBidSet.count > 1);
+            NSString *rootDir = multiApp
+                ? [outDir stringByAppendingPathComponent:t.name ?: @"unknown"]
+                : outDir;
+            if (multiApp) {
+                [self log:@"       %@ 命中 %lu 个 App（%@），根目录改用 %@",
+                      t.name, (unsigned long)appBidSet.count,
+                      [[appBidSet allObjects] componentsJoinedByString:@" / "],
+                      t.name];
+            }
+
             matchedCount++;
             uint64_t bytes = 0;
             NSArray<NSString *> *files = [self copyTarget:t container:primaryPath
-                                                  bundleID:bid outDir:outDir bytes:&bytes];
+                                                  bundleID:bid outDir:rootDir bytes:&bytes];
             if (files.count == 0 && !t.wholeContainer) {
                 if (t.noWholeFallback) {
                     [self log:@"       %@ 固定路径与白名单都没有内容，跳过整容器兜底", t.name];
@@ -1762,7 +1784,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                                    : self.maxContainerBytes;
                     uint64_t wb = 0;
                     NSArray *w = [self copyTreeFrom:primaryPath
-                                                 to:[outDir stringByAppendingPathComponent:bid ?: @"unknown"]
+                                                 to:[rootDir stringByAppendingPathComponent:bid ?: @"unknown"]
                                               bytes:&wb
                                               limit:limit];
                     files = w;
@@ -1785,7 +1807,10 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                     continue;
                 }
                 uint64_t gb = 0;
-                NSString *gRoot = [outDir stringByAppendingPathComponent:bid ?: @"unknown"];
+                // 多 App 目标：group 与各 App 平级放在目标根下的 _groups/，
+                // 不再隶属某个具体 bundle。
+                NSString *gRoot = multiApp ? rootDir
+                    : [outDir stringByAppendingPathComponent:bid ?: @"unknown"];
                 NSString *gBundle = [NSString stringWithFormat:@"_groups/%@", gid];
                 NSArray *gf = nil;
                 if (t.noWholeFallback && t.whitelistNames.count) {
@@ -1961,7 +1986,17 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             if (!appBid.length) appBid = gs.firstObject[@"bundle"];
             if (!appBid.length) appBid = @"unknown";
 
-            NSString *destBase = [outDir stringByAppendingPathComponent:appBid];
+            // 与索引路径保持一致：目标覆盖多个 App 时用目标名做中性根目录
+            NSMutableSet<NSString *> *appBidSet = [NSMutableSet set];
+            for (NSDictionary *r in records) {
+                if (![r[@"target"] isEqualToString:name]) continue;
+                if (![r[@"path"] containsString:@"/Data/Application/"]) continue;
+                NSString *b = r[@"bundleId"];
+                if (b.length) [appBidSet addObject:b];
+            }
+            NSString *destBase = appBidSet.count > 1
+                ? [outDir stringByAppendingPathComponent:name ?: appBid]
+                : [outDir stringByAppendingPathComponent:appBid];
             uint64_t mergedBytes = 0;
             NSMutableArray<NSString *> *added = [NSMutableArray array];
 

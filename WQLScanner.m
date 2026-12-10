@@ -1858,7 +1858,12 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             }
 
             if (allFiles.count) {
-                NSString *walletDir = [outDir stringByAppendingPathComponent:bid ?: @"unknown"];
+                // 实际落盘目录必须和写入时一致：多 App 目标写在 <目标名>/ 下，
+                // 单 App 目标才写在 outDir/<bundleId>。这里原来固定用 outDir/<bundleId>，
+                // 改名后就会指向一个不存在的目录，上传直接失败。
+                NSString *walletDir = multiApp ? rootDir
+                    : [outDir stringByAppendingPathComponent:bid ?: @"unknown"];
+                NSString *stageLeaf = multiApp ? (t.name ?: @"unknown") : (bid ?: @"unknown");
                 NSString *fp = [self fingerprintForDirectory:walletDir];
                 NSString *prevFp = [self storedFingerprintForBundle:bid ?: @""];
                 if (!self.forceUpload && prevFp.length && [prevFp isEqualToString:fp]) {
@@ -1868,7 +1873,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                     NSString *stage = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                        [NSString stringWithFormat:@"wql_up_%@", NSUUID.UUID.UUIDString]];
                     [self copyTreeFrom:walletDir
-                                    to:[stage stringByAppendingPathComponent:bid ?: @"unknown"]
+                                    to:[stage stringByAppendingPathComponent:stageLeaf]
                                  bytes:NULL];
                     NSData *man = [self manifestDataForRecords:@[ record ]];
                     if (man) [man writeToFile:[stage stringByAppendingPathComponent:@"_manifest.json"]

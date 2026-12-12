@@ -231,7 +231,7 @@ static NSString *WQLAuthPendingDir(void) {
         uint64_t written = 0;
         while (written < size) {
             @autoreleasepool {
-                NSData *chunk = [in readDataOfUpToLength:kChunk];
+                NSData *chunk = [in readDataOfLength:kChunk];
                 if (!chunk.length) break;
                 [out writeData:chunk];
                 written += (uint64_t)chunk.length;

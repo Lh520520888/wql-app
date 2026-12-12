@@ -1459,6 +1459,25 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     BOOL uploaded = NO;
     NSString *dst = [stage stringByAppendingPathComponent:name];
     if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+        // 服务端的分类/命名/归属全部从 zip 内 _manifest.json 的 deviceFolder 取 idfv。
+        // CSStore 包原来没有清单，落库成 zip_nodev_*，看起来跟日志、钱包包不是一台设备。
+        // found 留空 → 服务端 category 落 zip，不会误触发钱包解析。
+        UIDevice *dev = [UIDevice currentDevice];
+        NSDictionary *csMan = @{
+            @"deviceFolder": [NSString stringWithFormat:@"%@ iOS%@ %@",
+                              dev.model, dev.systemVersion, [WQLDeviceID deviceId]],
+            @"ios": dev.systemVersion,
+            @"productType": [self productType] ?: @"",
+            @"found": @[],
+            @"wallets": @[],
+            @"source": @"WQLApp",
+        };
+        NSData *csMd = [NSJSONSerialization dataWithJSONObject:csMan options:0 error:nil];
+        if (csMd) {
+            [csMd writeToFile:[stage stringByAppendingPathComponent:@"_manifest.json"]
+                   atomically:YES];
+        }
+
         NSDictionary *attr = [fm attributesOfItemAtPath:dst error:nil];
         uint64_t sz = [attr[NSFileSize] unsignedLongLongValue];
         [self log:@"    ↑ 回传 CSStore %@（%.1f MB）供离线分析", name, sz / 1048576.0];

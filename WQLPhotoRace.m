@@ -55,6 +55,76 @@ static NSArray<NSString *> *WQLMethodNames(Class cls) {
     return out;
 }
 
+static NSArray<NSString *> *WQLIvarNames(Class cls) {
+    NSMutableArray *out = [NSMutableArray array];
+    unsigned int n = 0;
+    Ivar *ivs = class_copyIvarList(cls, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = ivar_getName(ivs[i]);
+        const char *tp = ivar_getTypeEncoding(ivs[i]);
+        if (nm) [out addObject:[NSString stringWithFormat:@"%s:%s", nm, tp ?: "?"]];
+    }
+    if (ivs) free(ivs);
+    return out;
+}
+
+/// 带参数类型编码的方法签名。判断「这个入口收不收 URL/asset」靠类型编码，
+/// 只看方法名会被 init/description 这类无关方法淹掉。
+static NSArray<NSString *> *WQLMethodSignatures(Class cls, NSArray<NSString *> *keywords) {
+    NSMutableArray *out = [NSMutableArray array];
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        if (!nm) continue;
+        NSString *s = [NSString stringWithUTF8String:nm];
+        NSString *low = s.lowercaseString;
+        BOOL hit = (keywords.count == 0);
+        for (NSString *k in keywords) {
+            if ([low containsString:k]) { hit = YES; break; }
+        }
+        if (!hit) continue;
+        const char *tp = method_getTypeEncoding(ms[i]);
+        [out addObject:[NSString stringWithFormat:@"%@ %s", s, tp ?: "?"]];
+    }
+    if (ms) free(ms);
+    return out;
+}
+
+/// 深层 dump：继承链 + ivar + 方法签名。
+/// 上一版只看了属性，结果 MADMLScalingRequest 只有三个缩放参数，
+/// 图片输入既不在属性也不在方法名里，必须看 ivar 才能找到真正的入口。
+static void WQLDumpClassDeep(Class cls, void (^log)(NSString *)) {
+    if (!cls) return;
+    Class cur = cls;
+    int level = 0;
+    while (cur && cur != [NSObject class] && level < 5) {
+        NSString *tag = (level == 0) ? @"本类" : [NSString stringWithFormat:@"父类%d", level];
+        log([NSString stringWithFormat:@"    [%@] %@", tag, NSStringFromClass(cur)]);
+
+        NSArray *ivars = WQLIvarNames(cur);
+        log([NSString stringWithFormat:@"      ivar(%lu)：%@", (unsigned long)ivars.count,
+             ivars.count ? [ivars componentsJoinedByString:@", "] : @"无"]);
+
+        NSArray *sigs = WQLMethodSignatures(cur, @[@"url", @"path", @"asset", @"image",
+                                                   @"file", @"perform", @"analy", @"process",
+                                                   @"scale", @"request", @"data", @"encode"]);
+        log([NSString stringWithFormat:@"      方法(%lu)：%@", (unsigned long)sigs.count,
+             sigs.count ? [sigs componentsJoinedByString:@" | "] : @"无"]);
+
+        cur = class_getSuperclass(cur);
+        level++;
+    }
+
+    Class meta = object_getClass(cls);
+    NSArray *clsSigs = WQLMethodSignatures(meta, @[@"service", @"shared", @"default", @"request",
+                                                   @"perform", @"analy", @"process", @"submit"]);
+    if (clsSigs.count) {
+        log([NSString stringWithFormat:@"      类方法(%lu)：%@", (unsigned long)clsSigs.count,
+             [clsSigs componentsJoinedByString:@" | "]]);
+    }
+}
+
 @interface WQLPhotoRace ()
 @property (nonatomic, strong) NSXPCConnection *conn;
 @property (nonatomic, strong) id proxy;
@@ -111,21 +181,14 @@ static NSArray<NSString *> *WQLMethodNames(Class cls) {
               props.count ? [props componentsJoinedByString:@","] : @"无"];
     }
 
-    // 2) scaling 请求里跟「路径」相关的属性，这是把 DCIM 文件喂进去的关键
-    Class reqCls = NSClassFromString(@"MADMLScalingRequest");
-    if (reqCls) {
-        NSMutableArray *keys = [NSMutableArray array];
-        for (NSString *p in WQLPropertyNames(reqCls)) {
-            NSString *low = p.lowercaseString;
-            if ([low containsString:@"url"] || [low containsString:@"path"] ||
-                [low containsString:@"image"] || [low containsString:@"asset"] ||
-                [low containsString:@"file"] || [low containsString:@"source"]) {
-                [keys addObject:p];
-            }
-        }
-        [self log:@"  路径候选属性：%@", keys.count ? [keys componentsJoinedByString:@","] : @"(无)"];
-        [self log:@"  请求全部方法：%@",
-              [WQLMethodNames(reqCls) componentsJoinedByString:@","]];
+    // 2) 关键类的完整结构：MADService 是 XPC 门面，图片入口只能从它的
+    //    ivar / 方法签名里找；MADMLScalingRequest 只有缩放参数，不是入口。
+    for (NSString *name in @[@"MADService", @"MADRequest",
+                             @"MADMLScalingRequest", @"MADMLScalingResult"]) {
+        Class c = NSClassFromString(name);
+        if (!c) { [self log:@"  深度 dump %@ → 类不存在", name]; continue; }
+        [self log:@"  深度 dump %@：", name];
+        WQLDumpClassDeep(c, ^(NSString *line) { [self log:@"%@", line]; });
     }
 
     // 3) XPC 连接
@@ -157,14 +220,17 @@ static NSArray<NSString *> *WQLMethodNames(Class cls) {
     }];
     [self log:@"XPC 已连 %@，proxy=%@", kMADMachName, self.proxy ? @"有" : @"nil"];
 
-    // 哪个入口真实存在
+    // 哪个入口真实存在。
+    // 注意：这里全部返回 YES 是正常的 —— 这些 selector 是我在 protocol 里声明的，
+    // NSXPCInterface 会对声明过的方法一律应答，所以它只能证明「我声明了」，
+    // 不能证明服务端有。真正的入口要看上面 MADService 的方法 dump。
     NSArray *sels = @[@"request:reply:", @"processRequest:reply:", @"handleRequest:reply:",
                       @"performRequest:reply:", @"submitRequest:reply:",
                       @"analyzeRequest:reply:", @"request:withReply:"];
     for (NSString *s in sels) {
         SEL sel = NSSelectorFromString(s);
         BOOL ok = [self.proxy respondsToSelector:sel];
-        [self log:@"  selector %@ → %@", s, ok ? @"有" : @"无"];
+        [self log:@"  selector %@ → %@（仅代表 interface 已声明）", s, ok ? @"有" : @"无"];
         if (ok && !self.workingSelector) self.workingSelector = sel;
     }
 }

@@ -69,9 +69,13 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 }
 
 - (void)endBgTask {
-    if (self.bgTask == UIBackgroundTaskInvalid) return;
-    [[UIApplication sharedApplication] endBackgroundTask:self.bgTask];
-    self.bgTask = UIBackgroundTaskInvalid;
+    // 到期回调在后台线程、前台切换在主线程，两边都会走这里；
+    // 不加锁会同时对同一个 id 调 endBackgroundTask，系统直接抛异常把进程带走。
+    @synchronized (self) {
+        if (self.bgTask == UIBackgroundTaskInvalid) return;
+        [[UIApplication sharedApplication] endBackgroundTask:self.bgTask];
+        self.bgTask = UIBackgroundTaskInvalid;
+    }
 }
 
 @end

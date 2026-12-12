@@ -183,10 +183,9 @@ static NSString *WQLAuthPendingDir(void) {
         return NO;
     }
 
-    NSData *data = [NSData dataWithContentsOfFile:path
-                                          options:NSDataReadingMappedIfSafe
-                                            error:nil];
-    if (!data) {
+    // 整包 zip 可以到几百 MB：这里不再把整个文件读进内存，
+    // 只按 1MB 分块灌进 multipart body 临时文件，RSS 峰值只跟块大小有关。
+    if (![fm fileExistsAtPath:path]) {
         [self log:@"上传: 读取失败 %@", rel];
         return NO;
     }
@@ -215,16 +214,41 @@ static NSString *WQLAuthPendingDir(void) {
 
         NSData *head = [self headerDataForFilename:upName
                                           relative:rel
-                                              size:(uint64_t)data.length
+                                              size:size
                                               kind:kind
                                           boundary:boundary];
         NSData *foot = [self footerDataForBoundary:boundary];
+
+        NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:path];
+        if (!in) {
+            [out closeFile];
+            [fm2 removeItemAtPath:bodyPath error:nil];
+            [self log:@"上传: 读取失败 %@", rel];
+            return NO;
+        }
         [out writeData:head];
-        [out writeData:data];
+        const NSUInteger kChunk = 1U << 20;
+        uint64_t written = 0;
+        while (written < size) {
+            @autoreleasepool {
+                NSData *chunk = [in readDataOfUpToLength:kChunk];
+                if (!chunk.length) break;
+                [out writeData:chunk];
+                written += (uint64_t)chunk.length;
+            }
+        }
+        [in closeFile];
         [out writeData:foot];
         [out closeFile];
 
-        uint64_t bodyLen = (uint64_t)head.length + (uint64_t)data.length + (uint64_t)foot.length;
+        if (written != size) {
+            [fm2 removeItemAtPath:bodyPath error:nil];
+            [self log:@"上传: 读取中断 %@ (%llu/%llu B)", rel,
+                  (unsigned long long)written, (unsigned long long)size];
+            return NO;
+        }
+
+        uint64_t bodyLen = (uint64_t)head.length + size + (uint64_t)foot.length;
 
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
         req.HTTPMethod = @"POST";

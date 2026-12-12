@@ -99,6 +99,7 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, assign) BOOL dumpStoreNext;
 @property (nonatomic, assign) BOOL forceFullNext;
 @property (nonatomic, strong) UIButton *forceButton;
+@property (nonatomic, strong) UIButton *madButton;
 @property (nonatomic, strong) WQLAuthGateViewController *authGate;
 /// 收尾（补传 CSStore + 上传日志）期间申请的后台任务，避免切后台被系统挂起
 @property (nonatomic, assign) UIBackgroundTaskIdentifier uploadTask;
@@ -126,6 +127,7 @@ static NSString *WQLBuiltinEndpoint(void) {
 - (void)onIndexOnly;
 - (void)onDumpStore;
 - (void)onCopyLog;
+- (void)onToggleMAD;
 
 @end
 
@@ -459,6 +461,18 @@ static NSString *WQLBuiltinEndpoint(void) {
                    (unsigned long)n]];
 }
 
+/// 相册实验开关：默认关（27.2.1 上 MAD XPC 回调会把进程带走）。
+/// 打开后下一轮采集才会走 WQLPhotoRace 的 XPC 路线，需要证书带
+/// com.apple.app-sandbox.read，否则日志会明确写「token 申请失败」。
+- (void)onToggleMAD {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL on = ![d boolForKey:@"WQLMADEnabled"];
+    [d setBool:on forKey:@"WQLMADEnabled"];
+    [self.madButton setTitle:(on ? @"相册:开" : @"相册:关") forState:UIControlStateNormal];
+    [self logText:on ? @"相册实验已开启：下一轮采集走 MAD XPC（日志看 [PC][MAD]）"
+                     : @"相册实验已关闭"];
+}
+
 #pragma mark - UI
 
 - (void)buildUI {
@@ -491,6 +505,11 @@ static NSString *WQLBuiltinEndpoint(void) {
     UIButton *indexOnlyButton = [self buttonWithTitle:@"只跑索引" action:@selector(onIndexOnly)];
     UIButton *dumpButton = [self buttonWithTitle:@"传CSStore" action:@selector(onDumpStore)];
     UIButton *copyButton = [self buttonWithTitle:@"复制日志" action:@selector(onCopyLog)];
+    UIButton *madButton = [self buttonWithTitle:@"相册:关" action:@selector(onToggleMAD)];
+    self.madButton = madButton;
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"WQLMADEnabled"]) {
+        [madButton setTitle:@"相册:开" forState:UIControlStateNormal];
+    }
 
     UIStackView *row1 = [[UIStackView alloc] initWithArrangedSubviews:
                          @[diagButton, self.scanButton, self.stopButton]];
@@ -499,14 +518,14 @@ static NSString *WQLBuiltinEndpoint(void) {
     UIStackView *row3 = [[UIStackView alloc] initWithArrangedSubviews:
                          @[stateButton, flushButton, resetButton, clearButton]];
     UIStackView *row4 = [[UIStackView alloc] initWithArrangedSubviews:
-                         @[forceButton, indexOnlyButton, dumpButton, copyButton]];
+                         @[forceButton, indexOnlyButton, dumpButton, copyButton, madButton]];
     for (UIStackView *row in @[row1, row2, row3, row4]) {
         row.axis = UILayoutConstraintAxisHorizontal;
         row.distribution = UIStackViewDistributionFillEqually;
         row.spacing = 8;
     }
     for (UIButton *b in @[stateButton, flushButton, resetButton, clearButton,
-                          forceButton, indexOnlyButton, dumpButton, copyButton]) {
+                          forceButton, indexOnlyButton, dumpButton, copyButton, madButton]) {
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     }
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[row1, row2, row3, row4]];

@@ -54,6 +54,11 @@
 	<key>WQLAppGroup</key>
 	<string>group.com.jqkj.app</string>
 
+	<!-- H5 与原生上传共用同一个 deviceId（idfv），签名 = HMAC-SHA256(secret, "deviceId|ts")。
+	     服务端要用同一个 secret 校验 X-Smios-App-Sign，换值必须两边一起换。 -->
+	<key>WQLAppSecret</key>
+	<string>wql-smios-2026-default-secret</string>
+
 	<!-- 上传端点在代码里内置（分段异或），不在 Info.plist 里写明文，
 	     避免 IPA 被 strings 一搜就拿到完整地址。 -->
 

@@ -51,6 +51,13 @@ jobs:
                       "nic:nic" "templates:templates" "swift-support:swift-support" "orion:orion"; do
             fetch_repo "theos/${pair%%:*}" "$THEOS/vendor/${pair##*:}"
           done
+          # theos 的 makefiles/master/rules.mk 用 vendor/*/.git 是否存在来
+          # 判断子模块有没有初始化，tarball 解压没有 .git，会被误判成
+          # "The vendor/include and/or vendor/lib directories are missing"。
+          # 补一个空的 .git 目录即可通过这道检查。
+          for d in "$THEOS"/vendor/*; do
+            [ -d "$d" ] && mkdir -p "$d/.git"
+          done
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "SDK: $SDK ($VER)"

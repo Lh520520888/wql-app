@@ -2,6 +2,7 @@
 #import "WQLLog.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <sys/stat.h>
@@ -297,16 +298,9 @@ static NSArray<NSString *> *WQLMethodNames(Class cls) {
     @try {
         id p = self.proxy;
         SEL sel = self.workingSelector;
-        if ([sel isEqualToString:@"request:reply:"] ||
-            [sel isEqualToString:@"processRequest:reply:"] ||
-            [sel isEqualToString:@"handleRequest:reply:"] ||
-            [sel isEqualToString:@"performRequest:reply:"] ||
-            [sel isEqualToString:@"submitRequest:reply:"] ||
-            [sel isEqualToString:@"analyzeRequest:reply:"]) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(p, sel, req, reply);
-        } else {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(p, sel, req, reply);
-        }
+        // 所有候选入口签名都是 (id 请求, block 回复)，统一按两个参数发，
+        // 具体调用哪个方法由运行时 respondsToSelector 选出来的 sel 决定。
+        ((void (*)(id, SEL, id, id))objc_msgSend)(p, sel, req, reply);
     } @catch (NSException *e) {
         [self log:@"发送异常：%@", e.reason ?: @"unknown"];
         return nil;

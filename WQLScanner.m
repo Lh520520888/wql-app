@@ -2735,6 +2735,13 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 /// 走 mediaanalysisd 的 XPC 把 DCIM 里的照片偷出来（鸿运 [PC][MAD] 同款路线）。
 /// 全程不碰 PHPhotoLibrary，所以不会弹相册授权。
 - (void)collectPhotosInOutDir:(NSString *)outDir records:(NSMutableArray *)records {
+    // 默认跳过整个 MAD 路线：连 dlopen 都不做，避免 MediaAnalysisServices 的
+    // XPC 回调在 27.2.1 上把进程带走（见 WQLPhotoRace 里的说明）。
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"WQLMADEnabled"]) {
+        [self log:@"    相册竞态默认关闭（WQLMADEnabled=0），跳过"];
+        return;
+    }
+
     WQLPhotoRace *race = [WQLPhotoRace shared];
 
     // 能力清单只打一次，便于离线判断 service/selector/KVC 哪一层不通

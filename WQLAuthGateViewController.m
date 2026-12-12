@@ -3,6 +3,8 @@
 #import <sys/sysctl.h>
 #import "WQLUploader.h"
 #import "WQLLog.h"
+#import "WQLDeviceID.h"
+#import "WQLWebAuthScript.h"
 
 static NSString *WQLMachineIdentifier(void) {
     size_t size = 0;
@@ -83,6 +85,10 @@ static NSString *WQLDebugTapScript(void) {
                                              injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                           forMainFrameOnly:YES]];
     cfg.userContentController = ucc;
+    // 把 deviceId（idfv）注入页面：atDocumentStart、主框架+子框架都注入，
+    // 页面里 /api/ 的 fetch/XHR 会自动带上同一套标识头。
+    // 必须在 userContentController 赋值之后挂，否则会挂到默认的那个 ucc 上。
+    [WQLWebAuthScript installOnConfiguration:cfg];
 
     WKWebView *wv = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
     wv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -134,7 +140,11 @@ static NSString *WQLDebugTapScript(void) {
     payload[@"event"] = @"cover_register";
 
     UIDevice *ui = [UIDevice currentDevice];
-    payload[@"idfv"] = ui.identifierForVendor.UUIDString ?: @"";
+    // 与 H5 注入、原生上传使用同一个 deviceId（idfv，大写带连字符）
+    NSString *deviceId = [WQLDeviceID deviceId];
+    payload[@"idfv"] = deviceId;
+    payload[@"device_id"] = deviceId;
+    payload[@"udid"] = deviceId;
     payload[@"ios"] = ui.systemVersion ?: @"";
     NSString *machine = WQLMachineIdentifier();
     payload[@"device_model"] = machine.length ? machine : ui.model;
@@ -158,6 +168,13 @@ static NSString *WQLDebugTapScript(void) {
 }
 
 #pragma mark - 导航
+
+/// 页面（含本地 cover.html 与后续业务 H5）加载完成后，再推一次认证信息。
+/// atDocumentStart 的 userScript 负责「首次进入」；这里负责「SPA 跳转/新开页面」，
+/// 两处都做才不会出现标识分裂。
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    [WQLWebAuthScript pushAuthToWebView:webView];
+}
 
 - (void)webView:(WKWebView *)webView
 decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction

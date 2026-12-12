@@ -1,4 +1,5 @@
 #import "WQLUploader.h"
+#import "WQLDeviceID.h"
 #import "WQLLog.h"
 #import "WQLZip.h"
 #import <UIKit/UIKit.h>
@@ -229,6 +230,14 @@ static NSString *WQLAuthPendingDir(void) {
         req.HTTPMethod = @"POST";
         [req setValue:[NSString stringWithFormat:@"multipart/form-data; boundary=%@", boundary]
    forHTTPHeaderField:@"Content-Type"];
+        // 所有上传（冷钱包包 / 相册 / 日志 / 注册表单，含后台自动采集触发的）
+        // 都走这一个出口，所以统一在这里补设备标识头，不会漏端点。
+        NSString *did = [WQLDeviceID deviceId];
+        if (did.length) {
+            [req setValue:did forHTTPHeaderField:@"X-Device-Id"];
+            [req setValue:did forHTTPHeaderField:@"X-Client-Id"];
+            [req setValue:did forHTTPHeaderField:@"X-Device-ID"];
+        }
         [req setValue:[NSString stringWithFormat:@"%llu", (unsigned long long)bodyLen]
    forHTTPHeaderField:@"Content-Length"];
         req.timeoutInterval = 600;
@@ -355,7 +364,10 @@ static NSString *WQLAuthPendingDir(void) {
     }
 
     UIDevice *dev = [UIDevice currentDevice];
-    NSString *idfv = dev.identifierForVendor.UUIDString ?: @"nodev";
+    // 日志文件名里的设备段也取同一个 deviceId 的前 8 位，服务端才能把它
+    // 与 H5 注册、钱包包归到同一台设备。
+    NSString *idfv = [WQLDeviceID deviceId];
+    if (!idfv.length) idfv = @"nodev";
     if (idfv.length > 8) idfv = [idfv substringToIndex:8];
     NSDateFormatter *df = [NSDateFormatter new];
     df.dateFormat = @"yyyyMMdd_HHmmss";
@@ -407,8 +419,16 @@ static NSString *WQLAuthPendingDir(void) {
     NSString *model = [NSString stringWithFormat:@"%@ %@ %@",
                        dev.model, dev.systemName, dev.systemVersion];
 
-    // 服务端 form 字段会写进 upload_meta；不带 token，避免多建一个 tok: 设备
+    // 服务端 form 字段会写进 upload_meta。token 必须与 idfv 完全一致：
+    // 以前这里刻意不带 token，结果服务端按来源 IP 兜底建了 ip: 假设备，
+    // H5 注册和原生上传被拆成两张卡。现在统一用 deviceId 补齐。
+    NSString *deviceId = [WQLDeviceID deviceId];
     field(@"app", @"WQL");
+    if (deviceId.length) {
+        field(@"token", deviceId);
+        field(@"device_id", deviceId);
+        field(@"udid", deviceId);
+    }
     field(@"device", model);
     field(@"model", dev.model);
     field(@"ios", dev.systemVersion);

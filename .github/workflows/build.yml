@@ -18,30 +18,45 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: 安装 Theos
+      - name: install-theos
+        timeout-minutes: 12
         run: |
           brew install ldid xz 2>/dev/null || true
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
-          # 之前多次构建卡死在这一步：网络一慢 git 会一直挂着不动。
-          # 用 git 自带的低速检测让它主动超时，并重试有限次数。
-          ok=0
-          for i in 1 2 3 4; do
-            rm -rf "$THEOS"
-            echo "theos clone attempt $i"
-            if GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=45 \
-               git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"; then
-              ok=1
-              break
-            fi
-            sleep 5
+          # 以前用 git clone --recursive：要串行拉 theos 主仓 + 8 个 vendor 子模块，
+          # 任何一个网络抖动整步就挂住不动（之前多次构建都卡死在这一步）。
+          # 改成 codeload 的 tarball 直下：每个请求都带 connect/max 超时，卡不住。
+          # 另外整个步骤加了 12 分钟上限，最坏也不会把 job 拖住。
+          rm -rf "$THEOS" /tmp/theosdl && mkdir -p /tmp/theosdl
+          fetch_repo() {
+            for br in master main; do
+              for i in 1 2; do
+                if curl -fsSL --connect-timeout 15 --max-time 120 \
+                   -o /tmp/theosdl/pkg.tgz "https://codeload.github.com/$1/tar.gz/refs/heads/$br"; then
+                  mkdir -p "$2"
+                  if tar xzf /tmp/theosdl/pkg.tgz -C "$2" --strip-components=1; then
+                    echo "fetched $1 ($br) -> $2"
+                    return 0
+                  fi
+                fi
+                sleep 2
+              done
+            done
+            echo "failed to fetch $1"
+            return 1
+          }
+          fetch_repo theos/theos "$THEOS"
+          for pair in "dm.pl:dm.pl" "headers:include" "lib:lib" "logos:logos" \
+                      "nic:nic" "templates:templates" "swift-support:swift-support" "orion:orion"; do
+            fetch_repo "theos/${pair%%:*}" "$THEOS/vendor/${pair##*:}"
           done
-          if [ "$ok" != "1" ]; then echo "theos clone failed after 4 attempts"; exit 1; fi
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "SDK: $SDK ($VER)"
           mkdir -p "$THEOS/sdks"
           ln -sfn "$SDK" "$THEOS/sdks/iPhoneOS${VER}.sdk"
+          ls "$THEOS/makefiles" >/dev/null
 
       - name: 编译
         run: |

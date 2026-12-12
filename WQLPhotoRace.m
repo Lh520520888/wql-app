@@ -274,6 +274,16 @@ static NSArray<NSString *> *WQLMethodSignatures(Class cls, NSArray<NSString *> *
 
 - (NSUInteger)runWithOutDir:(NSString *)outDir {
     if (!outDir.length) return 0;
+
+    // 27.2.1 实测（incident A25D45C0）：MediaAnalysisServices 通过
+    // com.apple.NSXPCConnection.m-user.com.apple.mediaanalysisd.service.public 回调，
+    // 在 Swift metadata 访问处 SIGSEGV（EXC_BAD_ACCESS / KERN_INVALID_ADDRESS at 0x2），
+    // 直接把整个进程带走。默认关闭；需要再试时把 WQLMADEnabled 置 1。
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"WQLMADEnabled"]) {
+        [self log:@"相册竞态默认关闭（27.2.1 MAD XPC 回调崩溃），本轮跳过"];
+        return 0;
+    }
+
     [self log:@"===== 相册竞态采集开始 ====="];
 
     if (![self loadFrameworks]) { [self log:@"私有框架加载失败，放弃"]; return 0; }

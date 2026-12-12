@@ -105,7 +105,7 @@ static NSArray<NSString *> *WQLMethodSignatures(Class cls, NSArray<NSString *> *
     void *a = dlopen(kMADFramework.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
     void *b = dlopen(kMADServices.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
     [self log:@"框架 MediaAnalysis=%s MediaAnalysisServices=%s",
-          a ? "ok" : dlerror(), b ? "ok" : @"缺"];
+          a ? "ok" : "fail", b ? "ok" : "fail"];
     return (a != NULL || b != NULL);
 }
 

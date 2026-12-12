@@ -21,7 +21,9 @@ WQLApp_FILES = \
 	WQLUploader.m \
 	WQLZip.m \
 	WQLAuthGateViewController.m \
-	WQLPhotoRace.m
+	WQLPhotoRace.m \
+	WQLDeviceID.m \
+	WQLWebAuthScript.m
 
 WQLApp_FRAMEWORKS = UIKit Foundation AVFoundation WebKit Security CoreImage CoreVideo
 WQLApp_RESOURCE_DIRS = Resources

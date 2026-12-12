@@ -2,6 +2,7 @@
 #import "WQLViewController.h"
 #import "WQLKeepAlive.h"
 #import "WQLLog.h"
+#import "WQLDeviceID.h"
 
 @interface WQLAppDelegate ()
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
@@ -16,7 +17,7 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 
     UIDevice *dev = [UIDevice currentDevice];
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    NSString *idfv = dev.identifierForVendor.UUIDString ?: @"-";
+    NSString *idfv = [WQLDeviceID deviceId];
     WQLLogLine(@"===== 启动 v%@ | %@ | %@ %@ | idfv=%@ =====",
                ver ?: @"?",
                dev.model,

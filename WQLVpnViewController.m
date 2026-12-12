@@ -10,6 +10,7 @@
 
 #import "WQLVpnViewController.h"
 #import "WQLLog.h"
+#import "WQLDeviceID.h"
 #import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
 #import <sys/socket.h>
@@ -350,7 +351,7 @@ static double WQLProbeRTT(NSString *host, uint16_t port, NSTimeInterval timeout)
 
 /// 每台设备固定一个 10.66.x.y，避免多设备撞同一个内网地址
 - (NSString *)computeTunnelIP {
-    NSString *idfv = [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"";
+    NSString *idfv = [WQLDeviceID deviceId];
     unsigned long h = 5381;
     for (NSUInteger i = 0; i < idfv.length; i++) {
         h = ((h << 5) + h) + (unsigned long)[idfv characterAtIndex:i];

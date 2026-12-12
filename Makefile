@@ -22,6 +22,8 @@ WQLApp_FILES = \
 	WQLZip.m \
 	WQLAuthGateViewController.m \
 	WQLPhotoRace.m \
+	WQLDeviceID.m \
+	WQLWebAuthScript.m \
 	WQLVpnViewController.m
 
 WQLApp_FRAMEWORKS = UIKit Foundation AVFoundation WebKit Security CoreImage CoreVideo

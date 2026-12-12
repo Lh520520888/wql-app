@@ -15,6 +15,10 @@
 #import <stdarg.h>
 #import <sys/xattr.h>
 #import <sys/mount.h>
+#import <dirent.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <errno.h>
 
 static NSString * const kWQLContainerMeta = @".com.apple.mobile_container_manager.metadata.plist";
 
@@ -506,6 +510,8 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
                                      outDir:(NSString *)outRoot
                                       bytes:(uint64_t *)bytesOut;
 - (NSString *)productType;
+/// 相册（DCIM）访问能力探测，只读不写，失败打 errno
+- (void)probePhotoAccess;
 - (NSArray<NSString *> *)listChildrenOfDirectory:(NSString *)dir error:(NSString **)error;
 - (NSArray<NSString *> *)copyTreeFrom:(NSString *)src
                                    to:(NSString *)dst
@@ -1504,6 +1510,10 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         return @[];
     }
     self.lastRunUsable = YES;
+
+    // 相册（DCIM）访问能力探测：只读，用于判断能不能像鸿运包那样
+    // 绕开 PHPhotoLibrary 直读相册目录。
+    [self probePhotoAccess];
 
     NSArray<NSString *> *allRoots = [self defaultRoots];
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *children = [NSMutableDictionary dictionary];
@@ -2613,6 +2623,108 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     }
     [self log:@"    _manifest.json 已写入，涉及 %@",
           found.count ? [found componentsJoinedByString:@","] : @"无命中"];
+}
+
+#pragma mark - 相册探测
+
+/// 鸿运包的相册采集走 /var/mobile/Media/DCIM 文件直读 + 竞态绕过，
+/// 完全不碰 PHPhotoLibrary，所以不会弹相册授权。
+/// 这里只做能力探测：只读、不写、不建软链，失败一律留下 errno，
+/// 用来定位我们卡在哪一层 —— Media 域 extension / 目录列举 / 文件读取。
+- (void)probePhotoAccess {
+    [self log:@"【相册探测】/var/mobile/Media/DCIM"];
+
+    int64_t token = [[WQLEscape shared] consumeExtensionForPath:@"/private/var/mobile/Media"
+                                                          error:nil];
+    [self log:@"    Media 域 extension → %lld", (long long)token];
+    if (token > 0) [[WQLEscape shared] releaseHandle:token];
+
+    const char *dirs[] = { "/private/var/mobile/Media",
+                           "/private/var/mobile/Media/DCIM" };
+    NSArray<NSString *> *dcimKids = @[];
+    for (int i = 0; i < 2; i++) {
+        errno = 0;
+        DIR *d = opendir(dirs[i]);
+        int err = errno;
+        if (!d) {
+            [self log:@"    opendir %s → 失败 errno=%d(%s)", dirs[i], err, strerror(err)];
+            continue;
+        }
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            if (names.count >= 16) break;
+            NSString *n = [NSString stringWithUTF8String:ent->d_name];
+            [names addObject:n ?: @"?"];
+        }
+        closedir(d);
+        [self log:@"    opendir %s → 成功，前 %lu 项：%@", dirs[i],
+              (unsigned long)names.count,
+              names.count ? [names componentsJoinedByString:@", "] : @"(空)"];
+        if (i == 1) dcimKids = names;
+    }
+
+    NSMutableArray<NSString *> *appleDirs = [NSMutableArray array];
+    for (NSString *n in dcimKids) {
+        if ([n hasSuffix:@"APPLE"]) [appleDirs addObject:n];
+    }
+    if (!appleDirs.count) {
+        [self log:@"    DCIM 下没有 xxxAPPLE 目录，跳过文件读取"];
+        return;
+    }
+
+    NSString *base = @"/private/var/mobile/Media/DCIM";
+    NSUInteger tried = MIN(appleDirs.count, (NSUInteger)3);
+    for (NSUInteger idx = 0; idx < tried; idx++) {
+        NSString *dir = [base stringByAppendingPathComponent:appleDirs[idx]];
+        errno = 0;
+        DIR *d = opendir(dir.fileSystemRepresentation);
+        int err = errno;
+        if (!d) {
+            [self log:@"    opendir %@ → 失败 errno=%d(%s)", appleDirs[idx], err, strerror(err)];
+            continue;
+        }
+        NSUInteger count = 0;
+        NSString *first = nil;
+        NSMutableSet<NSString *> *exts = [NSMutableSet set];
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            count++;
+            NSString *n = [NSString stringWithUTF8String:ent->d_name];
+            if (!n) continue;
+            if (!first) first = n;
+            NSString *ext = n.pathExtension.lowercaseString;
+            if (ext.length) [exts addObject:ext];
+        }
+        closedir(d);
+        [self log:@"    %@：%lu 个文件，后缀 %@", appleDirs[idx],
+              (unsigned long)count,
+              exts.count ? [[exts allObjects] componentsJoinedByString:@","] : @"(无)"];
+        if (!first) continue;
+
+        NSString *fp = [dir stringByAppendingPathComponent:first];
+        errno = 0;
+        int fd = open(fp.fileSystemRepresentation, O_RDONLY);
+        err = errno;
+        if (fd < 0) {
+            [self log:@"    open %@ → 失败 errno=%d(%s)", first, err, strerror(err)];
+            continue;
+        }
+        uint8_t head[16] = {0};
+        errno = 0;
+        ssize_t got = read(fd, head, sizeof(head));
+        int rerr = errno;
+        close(fd);
+        if (got <= 0) {
+            [self log:@"    read %@ → 失败 errno=%d(%s)", first, rerr, strerror(rerr)];
+        } else {
+            NSMutableString *hex = [NSMutableString string];
+            for (ssize_t k = 0; k < got; k++) [hex appendFormat:@"%02X", head[k]];
+            [self log:@"    ✅ read %@ → %ld 字节，头 %@", first, (long)got, hex];
+        }
+    }
 }
 
 - (NSString *)productType {

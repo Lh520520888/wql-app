@@ -6,7 +6,6 @@
 #import "WQLUploader.h"
 #import "WQLContainerQuery.h"
 #import "WQLPhotoRace.h"
-#import "WQLDeviceID.h"
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
@@ -2596,10 +2595,15 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         }];
     }
 
-    // 全 App 统一：deviceId = idfv（大写、带连字符）。
-    // 之前 idfv 为空时会生成随机 UUID 存进 NSUserDefaults，那会把同一台设备
-    // 分裂成两个标识；现在统一走 WQLDeviceID，内部只用 idfv + Keychain 兜底。
-    NSString *idfv = [WQLDeviceID deviceId];
+    NSString *idfv = [[UIDevice currentDevice] identifierForVendor].UUIDString;
+    if (!idfv.length) {
+        idfv = [[NSUserDefaults standardUserDefaults] stringForKey:@"WQLDeviceToken"];
+        if (!idfv.length) {
+            idfv = NSUUID.UUID.UUIDString;
+            [[NSUserDefaults standardUserDefaults] setObject:idfv forKey:@"WQLDeviceToken"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }
+    }
 
     UIDevice *dev = [UIDevice currentDevice];
     NSDictionary *man = @{

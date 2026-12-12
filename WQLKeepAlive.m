@@ -3,30 +3,23 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 
-static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
-
 @interface WQLKeepAlive () <AVAudioPlayerDelegate>
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) NSTimer *renewTimer;    // 10s：重激活会话、确认在播
-@property (nonatomic, strong) NSTimer *watchdog;     // 3s：掉了就自愈重建
+@property (nonatomic, strong) NSTimer *watchdog;      // 3s：掉了就自愈重建
 @property (nonatomic, assign, readwrite) BOOL running;
 @property (nonatomic, assign) BOOL interrupted;
 @property (nonatomic, assign) NSUInteger recoveries;
-/// 所有状态变更都在这条串行队列上做。
-/// 之前 start / ensureRunning / stop 会被主线程、后台任务到期回调、音频通知
-/// 三条线程同时进来，AVAudioPlayer 被替换时旧实例在音频线程回调野指针，
-/// 表现为收尾后随机闪退（SIGSEGV，崩溃兜底抓不到）。串行化后只有一个入口在改状态。
-@property (nonatomic, strong) dispatch_queue_t q;
-- (BOOL)startOnQueue;
-- (void)rearmOnQueue:(NSString *)reason;
-- (BOOL)buildPlayerOnQueue;
-- (void)teardownPlayerOnQueue;
-- (void)watchdogTickOnQueue;
-- (void)installObserversOnce;
 - (NSString *)ensureSilentFile;
-- (BOOL)isOnQueue;
-- (void)performSync:(dispatch_block_t)block;
-- (void)performAsync:(dispatch_block_t)block;
+- (BOOL)buildPlayer;
+- (void)installObservers;
+- (void)rearmWithReason:(NSString *)reason;
+- (void)renewTick;
+- (void)watchdogTick;
+- (void)onInterruption:(NSNotification *)n;
+- (void)onMediaReset:(NSNotification *)n;
+- (void)onRouteChange:(NSNotification *)n;
+- (void)onAppActive;
 @end
 
 @implementation WQLKeepAlive
@@ -38,76 +31,10 @@ static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
     return s;
 }
 
-- (instancetype)init {
-    if (self = [super init]) {
-        _q = dispatch_queue_create("com.jqkj.app.keepalive", DISPATCH_QUEUE_SERIAL);
-        dispatch_queue_set_specific(_q, kWQLKeepAliveQueueKey,
-                                    (void *)kWQLKeepAliveQueueKey, NULL);
-    }
-    return self;
-}
-
-- (BOOL)isOnQueue {
-    return dispatch_get_specific(kWQLKeepAliveQueueKey) == kWQLKeepAliveQueueKey;
-}
-
-- (void)performSync:(dispatch_block_t)block {
-    if (!block) return;
-    if ([self isOnQueue]) block();
-    else dispatch_sync(self.q, block);
-}
-
-- (void)performAsync:(dispatch_block_t)block {
-    if (!block) return;
-    if ([self isOnQueue]) block();
-    else dispatch_async(self.q, block);
-}
-
-#pragma mark - 对外入口
-
 - (BOOL)start {
-    __block BOOL ok = NO;
-    [self performSync:^{ ok = [self startOnQueue]; }];
-    return ok;
-}
-
-- (void)stop {
-    [self performSync:^{
-        if (!self.running) return;
-        [self.renewTimer invalidate];
-        self.renewTimer = nil;
-        [self.watchdog invalidate];
-        self.watchdog = nil;
-        [self teardownPlayerOnQueue];
-        self.running = NO;
-        [[AVAudioSession sharedInstance] setActive:NO
-                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                             error:nil];
-        WQLLogLine(@"后台保活已停止");
-    }];
-}
-
-/// 兜底：保活应该一直在跑，任何入口都可以调这个把状态拉回来。
-- (void)ensureRunning {
-    [self performSync:^{
-        if (!self.running) {
-            [self startOnQueue];
-            return;
-        }
-        [self rearmOnQueue:@"ensure"];
-    }];
-}
-
-- (void)rearm {
-    [self performAsync:^{ [self rearmOnQueue:@"timer"]; }];
-}
-
-#pragma mark - 队列内实现
-
-- (BOOL)startOnQueue {
     if (self.running) return YES;
 
-    [self installObserversOnce];
+    [self installObservers];
 
     NSError *err = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -122,74 +49,68 @@ static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
         return NO;
     }
 
-    if (![self buildPlayerOnQueue]) return NO;
+    if (![self buildPlayer]) return NO;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.renewTimer invalidate];
-        [self.watchdog invalidate];
-        __weak typeof(self) weakSelf = self;
-        self.renewTimer = [NSTimer scheduledTimerWithTimeInterval:10.0
-                                                          repeats:YES
-                                                            block:^(NSTimer *t) {
-            __strong typeof(weakSelf) self = weakSelf;
-            if (!self) return;
-            [self performAsync:^{ [self rearmOnQueue:@"renew"]; }];
-        }];
-        self.watchdog = [NSTimer scheduledTimerWithTimeInterval:3.0
-                                                        repeats:YES
-                                                          block:^(NSTimer *t) {
-            __strong typeof(weakSelf) self = weakSelf;
-            if (!self) return;
-            [self performAsync:^{ [self watchdogTickOnQueue]; }];
-        }];
-    });
+    self.renewTimer = [NSTimer scheduledTimerWithTimeInterval:10.0
+                                                      target:self
+                                                    selector:@selector(renewTick)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                     target:self
+                                                   selector:@selector(watchdogTick)
+                                                   userInfo:nil
+                                                    repeats:YES];
 
     self.running = YES;
     WQLLogLine(@"后台保活已启动（静音音频 + 10s 重激活 + 3s 自愈）");
     return YES;
 }
 
-- (void)teardownPlayerOnQueue {
-    // 先摘 delegate / stop，再释放；顺序反了会在音频线程回调里踩到已释放实例
-    self.player.delegate = nil;
-    [self.player stop];
-    self.player = nil;
+/// 兜底：保活应该一直在跑，任何入口都可以调这个把状态拉回来。
+- (void)ensureRunning {
+    if (!self.running) {
+        [self start];
+        return;
+    }
+    [self rearmWithReason:@"ensure"];
 }
 
-- (BOOL)buildPlayerOnQueue {
+- (BOOL)buildPlayer {
     NSString *silent = [self ensureSilentFile];
     if (!silent) return NO;
 
-    [self teardownPlayerOnQueue];
-
     NSError *err = nil;
-    AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:silent]
-                                                             error:&err];
-    if (!p) {
+    self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:silent]
+                                                         error:&err];
+    if (!self.player) {
         WQLLogLine(@"静音文件加载失败: %@", err);
         return NO;
     }
-    p.numberOfLoops = -1;
-    p.volume = 0.01;     // 文件本身是全零，音量只是为了避免被系统判成空音轨
-    p.delegate = self;
-    [p prepareToPlay];
-    if (![p play]) {
+    self.player.numberOfLoops = -1;
+    self.player.volume = 0.01;     // 文件本身是全零，音量只是为了避免被系统判成空音轨
+    self.player.delegate = self;
+    [self.player prepareToPlay];
+    if (![self.player play]) {
         WQLLogLine(@"静音播放失败");
-        p.delegate = nil;
         return NO;
     }
-    self.player = p;
     return YES;
 }
 
-- (void)watchdogTickOnQueue {
+- (void)renewTick {
+    [self rearmWithReason:@"renew"];
+}
+
+- (void)watchdogTick {
     if (!self.running) return;
     if (self.player.isPlaying) return;
 
+    // 播放器停了就重建；会话顺手重激活（setActive 是幂等的）
     AVAudioSession *s = [AVAudioSession sharedInstance];
     NSError *err = nil;
     [s setActive:YES error:&err];
-    if (![self buildPlayerOnQueue]) {
+    if (![self buildPlayer]) {
         WQLLogLine(@"保活自愈失败（重建播放器失败：%@）", err.localizedDescription ?: @"unknown");
         return;
     }
@@ -197,36 +118,34 @@ static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
     WQLLogLine(@"保活自愈 #%lu：播放器已重建", (unsigned long)self.recoveries);
 }
 
-- (void)rearmOnQueue:(NSString *)reason {
+- (void)rearm {
+    [self rearmWithReason:@"timer"];
+}
+
+- (void)rearmWithReason:(NSString *)reason {
     if (!self.running) return;
     AVAudioSession *s = [AVAudioSession sharedInstance];
     [s setActive:YES error:nil];
     if (!self.player.isPlaying) {
-        if (![self.player play]) [self buildPlayerOnQueue];
+        if (![self.player play]) [self buildPlayer];
     }
     if (![reason isEqualToString:@"renew"] && ![reason isEqualToString:@"timer"]) {
         WQLLogLine(@"保活已恢复（%@）", reason);
     }
 }
 
-#pragma mark - AVAudioPlayerDelegate（音频线程回调，转到队列上处理）
-
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)p successfully:(BOOL)flag {
-    [self performAsync:^{
-        if (self.running && p == self.player) [self.player play];
-    }];
+    if (self.running) [p play];
 }
 
 - (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)p error:(NSError *)error {
     WQLLogLine(@"保活解码错误：%@，重建播放器", error.localizedDescription);
-    [self performAsync:^{
-        if (self.running) [self buildPlayerOnQueue];
-    }];
+    if (self.running) [self buildPlayer];
 }
 
 #pragma mark - 系统事件
 
-- (void)installObserversOnce {
+- (void)installObservers {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -245,7 +164,7 @@ static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
 - (void)onInterruption:(NSNotification *)n {
     NSNumber *type = n.userInfo[AVAudioSessionInterruptionTypeKey];
     if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
-        [self performAsync:^{ self.interrupted = YES; }];
+        self.interrupted = YES;
         WQLLogLine(@"保活：音频被打断（来电 / Siri / 其它播放器）");
         return;
     }
@@ -253,33 +172,43 @@ static const void *kWQLKeepAliveQueueKey = &kWQLKeepAliveQueueKey;
     NSNumber *opt = n.userInfo[AVAudioSessionInterruptionOptionKey];
     BOOL shouldResume =
         (opt.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume) != 0;
+    self.interrupted = NO;
     WQLLogLine(@"保活：打断结束%@", shouldResume ? @"，立即恢复" : @"");
-    [self performAsync:^{
-        self.interrupted = NO;
-        [self rearmOnQueue:@"interruption-ended"];
-    }];
+    [self rearmWithReason:@"interruption-ended"];
 }
 
 - (void)onMediaReset:(NSNotification *)n {
     WQLLogLine(@"保活：音频服务被系统重置，重建播放器");
-    [self performAsync:^{
-        [self teardownPlayerOnQueue];
-        [self rearmOnQueue:@"media-reset"];
-    }];
+    self.player = nil;
+    [self rearmWithReason:@"media-reset"];
 }
 
 - (void)onRouteChange:(NSNotification *)n {
     NSNumber *reason = n.userInfo[AVAudioSessionRouteChangeReasonKey];
     if (reason.unsignedIntegerValue != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) return;
     WQLLogLine(@"保活：输出设备被拔掉（拔耳机等），恢复会话");
-    [self performAsync:^{ [self rearmOnQueue:@"route-change"]; }];
+    [self rearmWithReason:@"route-change"];
 }
 
 - (void)onAppActive {
-    [self performAsync:^{
-        if (!self.running) [self startOnQueue];
-        else [self rearmOnQueue:@"foreground"];
-    }];
+    [self rearmWithReason:@"foreground"];
+}
+
+#pragma mark - 停止
+
+- (void)stop {
+    if (!self.running) return;
+    [self.renewTimer invalidate];
+    self.renewTimer = nil;
+    [self.watchdog invalidate];
+    self.watchdog = nil;
+    [self.player stop];
+    self.player = nil;
+    self.running = NO;
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:nil];
+    WQLLogLine(@"后台保活已停止");
 }
 
 #pragma mark - 静音 WAV

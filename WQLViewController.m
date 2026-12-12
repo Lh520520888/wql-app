@@ -818,11 +818,9 @@ static NSString *WQLBuiltinEndpoint(void) {
 /// 收尾期间申请的后台任务：iOS 默认只给约 30 秒，能覆盖住 14MB 补传 + 日志上传。
 - (void)beginBackgroundTaskForFinish {
     UIApplication *app = [UIApplication sharedApplication];
-    @synchronized (self) {
-        if (self.uploadTask != UIBackgroundTaskInvalid) {
-            [app endBackgroundTask:self.uploadTask];
-            self.uploadTask = UIBackgroundTaskInvalid;
-        }
+    if (self.uploadTask != UIBackgroundTaskInvalid) {
+        [app endBackgroundTask:self.uploadTask];
+        self.uploadTask = UIBackgroundTaskInvalid;
     }
 
     __weak typeof(self) weakSelf = self;
@@ -831,12 +829,8 @@ static NSString *WQLBuiltinEndpoint(void) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
         if (self.uploadTask != UIBackgroundTaskInvalid) {
-            @synchronized (self) {
-                if (self.uploadTask != UIBackgroundTaskInvalid) {
-                    [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
-                    self.uploadTask = UIBackgroundTaskInvalid;
-                }
-            }
+            [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
+            self.uploadTask = UIBackgroundTaskInvalid;
         }
         // 到期还没传完：释放保活，避免进程被系统直接杀掉
         [self endBusy];
@@ -845,11 +839,9 @@ static NSString *WQLBuiltinEndpoint(void) {
 
 /// 收尾结束：释放后台任务并释放保活（endBusy 自带幂等，不会被重复扣减）。
 - (void)endBackgroundTaskAndBusy {
-    @synchronized (self) {
-        if (self.uploadTask != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
-            self.uploadTask = UIBackgroundTaskInvalid;
-        }
+    if (self.uploadTask != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:self.uploadTask];
+        self.uploadTask = UIBackgroundTaskInvalid;
     }
     [self endBusy];
 }
@@ -912,12 +904,8 @@ static NSString *WQLBuiltinEndpoint(void) {
 #pragma mark - 保活（扫描/上传共用，按引用计数）
 
 - (void)beginBusy {
-    // 引用计数只在主线程加减；后台任务到期回调也会走 endBusy，必须加锁，
-    // 否则计数可能被减穿，后面的 endBackgroundTask 会拿到无效 id。
-    @synchronized (self) {
-        self.busyDepth += 1;
-        if (self.busyDepth > 1) return;
-    }
+    self.busyDepth += 1;
+    if (self.busyDepth > 1) return;
 
     [[WQLKeepAlive shared] ensureRunning];
     BOOL alive = [WQLKeepAlive shared].running;
@@ -929,30 +917,22 @@ static NSString *WQLBuiltinEndpoint(void) {
                                                               expirationHandler:^{
         __strong typeof(weakVC) vc = weakVC;
         if (!vc) return;
-        @synchronized (vc) {
-            if (vc.bgTask != UIBackgroundTaskInvalid) {
-                [[UIApplication sharedApplication] endBackgroundTask:vc.bgTask];
-                vc.bgTask = UIBackgroundTaskInvalid;
-            }
+        if (vc.bgTask != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:vc.bgTask];
+            vc.bgTask = UIBackgroundTaskInvalid;
         }
     }];
 }
 
 - (void)endBusy {
-    NSUInteger depth = 0;
-    @synchronized (self) {
-        if (self.busyDepth == 0) return;
-        self.busyDepth -= 1;
-        depth = self.busyDepth;
-    }
-    if (depth > 0) return;
+    if (self.busyDepth == 0) return;
+    self.busyDepth -= 1;
+    if (self.busyDepth > 0) return;
 
     // 保活不在这里停：本轮跑完后 App 仍要能在后台待命（被系统杀掉前随时可续扫）
-    @synchronized (self) {
-        if (self.bgTask != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:self.bgTask];
-            self.bgTask = UIBackgroundTaskInvalid;
-        }
+    if (self.bgTask != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:self.bgTask];
+        self.bgTask = UIBackgroundTaskInvalid;
     }
 }
 

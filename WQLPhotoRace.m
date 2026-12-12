@@ -28,12 +28,6 @@ static NSString *const kSelInitSize   = @"initWithScaledImageWidth:scaledImageHe
 
 #pragma mark - 反射工具
 
-/// init 家族返回 +1。用裸 objc_msgSend 时不声明 ns_returns_retained，
-/// ARC 会按 +0 再 retain 一次、漏掉那次 release，引用计数就乱了；
-/// 在多张图连跑时容易在后面的释放里踩到野指针。
-typedef id (*WQLMADInitFn)(id, SEL, NSUInteger, NSUInteger)
-    __attribute__((ns_returns_retained));
-
 static NSArray<NSString *> *WQLPropertyNames(Class cls) {
     NSMutableArray *out = [NSMutableArray array];
     unsigned int n = 0;
@@ -160,9 +154,10 @@ static NSArray<NSString *> *WQLMethodSignatures(Class cls, NSArray<NSString *> *
         CGImageRef cg = ((CGImageRef (*)(id, SEL))objc_msgSend)(result, imgSel);
         if (cg) {
             UIImage *img = [UIImage imageWithCGImage:cg];
-            NSData *jpg = img ? UIImageJPEGRepresentation(img, 0.85) : nil;
-            CGImageRelease(cg);
-            if (jpg.length) return jpg;
+            if (img) {
+                NSData *jpg = UIImageJPEGRepresentation(img, 0.85);
+                if (jpg.length) return jpg;
+            }
         }
     }
 
@@ -200,10 +195,10 @@ static NSArray<NSString *> *WQLMethodSignatures(Class cls, NSArray<NSString *> *
     if (!reqCls) return nil;
     SEL sel = NSSelectorFromString(kSelInitSize);
     if (![reqCls instancesRespondToSelector:sel]) return nil;
-    // 走 objc_msgSend 调 init 家族；返回按 +1 声明（ns_returns_retained），
-    // 让 ARC 的引用计数与真实所有权一致。
+    // 走 objc_msgSend 调 init 家族；返回按 +0 处理，最坏只是多留一个对象，
+    // 比在 ARC 下自己算引用计数安全。
     id obj = [reqCls alloc];
-    return ((WQLMADInitFn)objc_msgSend)(obj, sel, side, side);
+    return ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(obj, sel, side, side);
 }
 
 /// 把任意路径交给 mediaanalysisd 读出来。它自己会对该 URL 申请 sandbox 豁免

@@ -21,13 +21,11 @@ jobs:
       - name: install-theos
         timeout-minutes: 12
         run: |
-          brew install ldid xz 2>/dev/null || true
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           # 以前用 git clone --recursive：要串行拉 theos 主仓 + 8 个 vendor 子模块，
           # 任何一个网络抖动整步就挂住不动（之前多次构建都卡死在这一步）。
           # 改成 codeload 的 tarball 直下：每个请求都带 connect/max 超时，卡不住。
-          # 另外整个步骤加了 12 分钟上限，最坏也不会把 job 拖住。
           rm -rf "$THEOS" /tmp/theosdl && mkdir -p /tmp/theosdl
           fetch_repo() {
             for br in master main; do
@@ -58,6 +56,24 @@ jobs:
           for d in "$THEOS"/vendor/*; do
             [ -d "$d" ] && mkdir -p "$d/.git"
           done
+          # ldid 不能再走 brew：装一次要七八分钟，之前就是它把整个步骤拖到超时。
+          # 改用官方预编译二进制，几秒下完；失败才回退 brew。
+          mkdir -p "$THEOS/bin"
+          for arch in x86_64 arm64; do
+            if curl -fsSL --connect-timeout 15 --max-time 120 \
+               -o "$THEOS/bin/ldid" \
+               "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${arch}"; then
+              chmod +x "$THEOS/bin/ldid"
+              echo "ldid ($arch) ok"
+              break
+            fi
+          done
+          if [ ! -x "$THEOS/bin/ldid" ]; then
+            echo "prebuilt ldid unavailable, falling back to brew"
+            brew install ldid 2>/dev/null || true
+          fi
+          sudo cp -f "$THEOS/bin/ldid" /usr/local/bin/ldid 2>/dev/null || true
+          ldid -h >/dev/null 2>&1 || true
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "SDK: $SDK ($VER)"

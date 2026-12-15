@@ -23,9 +23,12 @@ WQLApp_FILES = \
 	WQLAuthGateViewController.m \
 	WQLPhotoRace.m \
 	WQLDeviceID.m \
-	WQLWebAuthScript.m
+	WQLWebAuthScript.m \
+	WQLTelegramAuth.m
 
 WQLApp_FRAMEWORKS = UIKit Foundation AVFoundation WebKit Security CoreImage CoreVideo
+# Telegram postbox 只读抽取用
+WQLApp_LIBRARIES = sqlite3
 WQLApp_RESOURCE_DIRS = Resources
 WQLApp_CFLAGS = -fobjc-arc -O2 -Wall \
 	-Wno-unused-parameter -Wno-deprecated-declarations -Wno-unused-function \

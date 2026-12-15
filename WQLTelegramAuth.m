@@ -1,5 +1,6 @@
 #import "WQLTelegramAuth.h"
 #import <sqlite3.h>
+#import <dispatch/dispatch.h>
 
 #pragma mark - 小工具
 
@@ -110,9 +111,32 @@ static void WQLTGSetMeta(sqlite3 *out, NSString *k, NSString *v) {
     sqlite3_finalize(st);
 }
 
+/// 统计库里某条 SQL 的整数值（用于多次抽取时累计统计，避免被后一轮覆盖）
+static NSUInteger WQLTGCount(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    NSUInteger n = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = (NSUInteger)sqlite3_column_int64(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    return n;
+}
+
 #pragma mark - 实现
 
 @implementation WQLTelegramAuth
+
+/// 本轮扫描里已经交给上层的 auth_extract.sqlite 路径。
+/// 同一份库被 App 容器和 App Group 各抽一次时，第二次返回空数组，
+/// 避免上层在 manifest 里重复登记同一个文件。
+static NSMutableSet<NSString *> *WQLTGEmittedPaths(void) {
+    static NSMutableSet<NSString *> *s = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [NSMutableSet set]; });
+    return s;
+}
 
 /// 候选库位置（相对容器根）：
 ///   Documents/postbox/db/db_sqlite                        ← 部分旧版
@@ -166,19 +190,21 @@ static void WQLTGSetMeta(sqlite3 *out, NSString *k, NSString *v) {
   withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *outPath = [destDir stringByAppendingPathComponent:@"auth_extract.sqlite"];
 
+    // 同一个库会被 App 容器 + App Group 各调一次。后一轮不能覆盖前一轮：
+    // 打开已有库追加写，统计也从库内取全量。
+    BOOL existedBefore = [fm fileExistsAtPath:outPath];
+
     sqlite3 *out = WQLTGOpenOut(outPath);
     if (!out) {
         L(@"       ⛔ auth 抽取：无法创建 auth_extract.sqlite");
         return @[];
     }
 
-    NSUInteger rows = 0;
-    NSMutableSet<NSString *> *accounts = [NSMutableSet set];
+    NSUInteger roundRows = 0;          // 本轮新增/更新条数
 
     for (NSString *dbPath in dbs) {
         NSString *account = WQLTGAccountFromPath(dbPath);
         if (!account.length) account = @"default";
-        [accounts addObject:account];
 
         NSString *src = [dbPath.lastPathComponent stringByAppendingString:@""];
         NSRange r = [dbPath rangeOfString:@"/postbox/db/"];
@@ -217,29 +243,52 @@ static void WQLTGSetMeta(sqlite3 *out, NSString *k, NSString *v) {
         if (here) {
             L([NSString stringWithFormat:@"       auth 抽取 ok %@：%lu 条",
                src, (unsigned long)here]);
-            rows += here;
+            roundRows += here;
         } else {
             L([NSString stringWithFormat:@"       auth 抽取 空 %@（无 t0/t1 凭据行）", src]);
         }
     }
 
+    // 统计从库里取全量：多轮抽取后 accounts / rows 是累计值，不是最后一轮
+    NSUInteger totalAccounts = WQLTGCount(out, "SELECT COUNT(DISTINCT account) FROM tg_auth");
+    NSUInteger totalRows = WQLTGCount(out, "SELECT COUNT(*) FROM tg_auth");
+
     WQLTGSetMeta(out, @"schema", @"wql-tg-auth-v1");
-    WQLTGSetMeta(out, @"accounts", [NSString stringWithFormat:@"%lu", (unsigned long)accounts.count]);
-    WQLTGSetMeta(out, @"rows", [NSString stringWithFormat:@"%lu", (unsigned long)rows]);
+    WQLTGSetMeta(out, @"accounts", [NSString stringWithFormat:@"%lu", (unsigned long)totalAccounts]);
+    WQLTGSetMeta(out, @"rows", [NSString stringWithFormat:@"%lu", (unsigned long)totalRows]);
     WQLTGSetMeta(out, @"savedAt", [NSString stringWithFormat:@"%.0f",
                                    [[NSDate date] timeIntervalSince1970]]);
     sqlite3_close(out);
 
-    if (rows == 0) {
+    // 库里一条凭据都没有：文件没有价值，删掉
+    if (totalRows == 0) {
         [fm removeItemAtPath:outPath error:nil];
+        [WQLTGEmittedPaths() removeObject:outPath];
         L(@"       auth 抽取完成：0 条（设备上没有登录态或 t1 结构变了）");
         return @[];
     }
 
     NSNumber *sz = [fm attributesOfItemAtPath:outPath error:nil][NSFileSize];
-    L([NSString stringWithFormat:@"       auth 抽取完成：%lu 个账号，%lu 条凭据，%@",
-       (unsigned long)accounts.count, (unsigned long)rows,
-       [self human:sz.unsignedLongLongValue]]);
+    NSString *human = [self human:sz.unsignedLongLongValue];
+
+    // 同一个文件本轮已经交给上层一次，第二次不要再登记（避免 manifest 重复）
+    @synchronized (WQLTGEmittedPaths()) {
+        if ([WQLTGEmittedPaths() containsObject:outPath]) {
+            L([NSString stringWithFormat:
+               @"       auth 累积：本轮 +%lu，合计 %lu 账号 / %lu 条，%@（同文件不重复登记）",
+               (unsigned long)roundRows, (unsigned long)totalAccounts,
+               (unsigned long)totalRows, human]);
+            return @[];
+        }
+        [WQLTGEmittedPaths() addObject:outPath];
+    }
+
+    if (roundRows == 0 && existedBefore) {
+        L([NSString stringWithFormat:@"       auth 抽取：本轮 0 条，沿用已有 %lu 条", (unsigned long)totalRows]);
+    } else {
+        L([NSString stringWithFormat:@"       auth 抽取完成：%lu 个账号，%lu 条凭据，%@",
+           (unsigned long)totalAccounts, (unsigned long)totalRows, human]);
+    }
     return @[outPath];
 }
 

@@ -256,6 +256,23 @@ static BOOL wqt_shim_grant(NSString *c)
     return YES;
 }
 
+/// 自身签不到时，逐级向上给父目录补签（最多 2 层）：
+/// InternalDaemon / PluginKitPlugin 这类根，整目录签会被拒，但父级 Containers/Data 常常能签下来
+static BOOL wqt_shim_grant_with_parents(NSString *c)
+{
+    if (wqt_shim_grant(c)) return YES;
+
+    NSString *p = c.stringByDeletingLastPathComponent;
+    for (int i = 0; i < 2 && p.length > 1; i++) {
+        if (wqt_shim_grant(p) && wqt_openable(c)) {
+            WQLLogLine(@"[hotd0g] 父目录补签生效：%@（根 %@）", c.lastPathComponent ?: c, p);
+            return YES;
+        }
+        p = p.stringByDeletingLastPathComponent;
+    }
+    return NO;
+}
+
 static int64_t wqt_token_for(NSString *path, int depth)
 {
     NSString *c = wqt_canon(path);
@@ -264,7 +281,7 @@ static int64_t wqt_token_for(NSString *path, int depth)
     if (wqt_recently_failed(c)) return WQLHDStatusNoToken;
 
     // 第一优先：shim（与相册同一条 Photos 原语，实测可用），不依赖自研 carrier
-    if (wqt_shim_grant(c)) {
+    if (wqt_shim_grant_with_parents(c)) {
         wqt_set_detail([NSString stringWithFormat:@"shim（%@）", c.lastPathComponent ?: c]);
         return kWQHDShimHandle;
     }

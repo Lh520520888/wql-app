@@ -147,7 +147,7 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     NSMutableSet<NSString *> *picked = [NSMutableSet set];
     uint64_t bytes = 0;
-    NSUInteger skipped = 0;
+    __block NSUInteger skipped = 0;
 
     // 1) pending 优先（断点续传）
     for (NSDictionary *it in pending) {

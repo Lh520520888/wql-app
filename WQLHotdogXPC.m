@@ -69,20 +69,20 @@ static BOOL wqx_attempt(NSString **outError)
     }
 
     Protocol *real = NSProtocolFromString(@"VCVoiceShortcutManagerXPCInterface");
-    id<NSXPCInterface> iface = [(id)ifaceClass interfaceWithProtocol:real ?: @protocol(WQLHDVoiceShortcuts)];
+    NSXPCInterface *iface = [(id)ifaceClass interfaceWithProtocol:real ?: @protocol(WQLHDVoiceShortcuts)];
     if (!real) {
         // 回包第 0 参要允许 FPSandboxingURLWrapper，否则解包失败
         Class wrapper = NSClassFromString(@"FPSandboxingURLWrapper");
         SEL resolve = @selector(resolveBookmarkData:completion:);
-        if (wrapper && [(NSXPCInterface *)iface respondsToSelector:@selector(classesForSelector:argumentIndex:ofReply:)]) {
-            NSSet *existing = [(NSXPCInterface *)iface classesForSelector:resolve argumentIndex:0 ofReply:YES];
+        if (wrapper && [iface respondsToSelector:@selector(classesForSelector:argumentIndex:ofReply:)]) {
+            NSSet *existing = [iface classesForSelector:resolve argumentIndex:0 ofReply:YES];
             NSMutableSet *allow = existing ? [existing mutableCopy] : [NSMutableSet set];
             [allow addObject:wrapper];
-            [(NSXPCInterface *)iface setClasses:allow forSelector:resolve argumentIndex:0 ofReply:YES];
+            [iface setClasses:allow forSelector:resolve argumentIndex:0 ofReply:YES];
         }
     }
 
-    conn.remoteObjectInterface = (NSXPCInterface *)iface;
+    conn.remoteObjectInterface = iface;
 
     [conn setInterruptionHandler:^{
         gConnected = NO;

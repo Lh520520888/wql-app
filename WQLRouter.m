@@ -1,5 +1,6 @@
 #import "WQLRouter.h"
 #import <dispatch/dispatch.h>
+#import "Hotd0gShim.h"
 #import "WQLBuildInfo.h"
 #import "WQLHotdogCarrier.h"
 #import "WQLHotdogToken.h"
@@ -61,12 +62,17 @@ static double wqr_score(WQLChannel ch, double fallbackMs)
     wqr_init();
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 
-    // 1) shim：相册那条 Photos 原语，能签就能读（Containers 实测）
+    // 1) shim：直接打一次真往返（绕开 Token 的 60s 缓存），测出真实耗时
+    static dispatch_once_t loggerOnce;
+    dispatch_once(&loggerOnce, ^{
+        hd_set_logger(^(NSString *line) { WQLLogLine(@"[hotd0g] %@", line); });
+    });
     CFAbsoluteTime a = CFAbsoluteTimeGetCurrent();
-    BOOL shim = [WQLHotdogToken shimAvailable];
+    NSDictionary *shimR = hd_photos_grant(@"/private/var/mobile/Containers/Data/Application");
     double shimMs = (CFAbsoluteTimeGetCurrent() - a) * 1000.0;
+    BOOL shim = [shimR[@"ok"] boolValue];
 
-    // 2) 自研 carrier：书签里已经有 0x2070 的机器才拿得到
+    // 2) 自研 carrier：书签里已经有 0x2070 的机器才拿得到（300s 节流，这里多是缓存命中）
     a = CFAbsoluteTimeGetCurrent();
     BOOL carrier = [WQLHotdogCarrier ensureWithBM:NULL blob:NULL];
     double carrierMs = (CFAbsoluteTimeGetCurrent() - a) * 1000.0;
@@ -78,7 +84,7 @@ static double wqr_score(WQLChannel ch, double fallbackMs)
     BOOL xpc = (st == WQLHDServiceAnswering);
 
     // 4) worse_query：版本级判定（<26 不存在；27.3b2+ 已修）
-    BOOL wq = [WQLBuildInfo worseQueryOSSupported];
+    BOOL wqVersionOK = [WQLBuildInfo worseQueryOSSupported];
 
     [gLock lock];
     gShimOK = shim;
@@ -88,16 +94,25 @@ static double wqr_score(WQLChannel ch, double fallbackMs)
     gCarrierMs = carrierMs;
     gPreflightDone = YES;
     gPreflightAt = CFAbsoluteTimeGetCurrent();
+    NSUInteger wqTries = gStat[WQLChannelWorseQuery].attempts;
+    NSUInteger wqOks = gStat[WQLChannelWorseQuery].ok;
     [gLock unlock];
 
-    WQLLogLine(@"[router] 预检 %.0fms：wq=%@ · shim=%@(%.0fms) · carrier=%@(%.0fms) · xpc=%@（%@）· 先上=%@",
+    double hdScore = wqr_score(WQLChannelHDPhotos, shim && shimMs > 0 ? shimMs : 40.0);
+    double wqScore = wqr_score(WQLChannelWorseQuery, 30.0);
+    NSString *first = [self hotdogFirst] ? @"hotd0g" : @"wq";
+
+    WQLLogLine(@"[router] 预检 %.0fms：wq=%@(%lu/%lu) · shim=%@(%.0fms) · carrier=%@(%.0fms 缓存) · xpc=%@（%@）",
                (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
-               wq ? @"可用" : @"不可用",
+               wqVersionOK ? ([self wqUsable] ? @"可用" : @"实测不可用") : @"版本不支持",
+               (unsigned long)wqOks, (unsigned long)wqTries,
                shim ? @"可用" : @"不可用", shimMs,
                carrier ? @"有" : @"无", carrierMs,
                xpc ? @"可达" : @"不可达",
-               xdetail.length ? xdetail : @"-",
-               [self hotdogFirst] ? @"hotd0g" : @"wq");
+               xdetail.length ? xdetail : @"-");
+    WQLLogLine(@"[router] 决策：hotd0g 得分 %.1f（%.0fms）vs wq 得分 %.1f（%lu 次实测）→ 先上=%@",
+               hdScore, shimMs > 0 ? shimMs : 40.0, wqScore,
+               (unsigned long)wqTries, first);
 }
 
 + (BOOL)wqUsable
@@ -150,7 +165,8 @@ static double wqr_score(WQLChannel ch, double fallbackMs)
     double shimMs = gShimMs;
     [gLock unlock];
 
-    double hd = wqr_score(WQLChannelHDPhotos, shimMs > 0 ? shimMs : 40.0);
+    double hd = wqr_score(WQLChannelHDPhotos,
+                          ([self shimUsable] && shimMs > 0) ? shimMs : 40.0);
     double wq = wqr_score(WQLChannelWorseQuery, 30.0);
     return hd > wq * 1.15;
 }

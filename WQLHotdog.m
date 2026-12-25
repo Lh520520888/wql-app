@@ -49,7 +49,9 @@ static const NSInteger kModeActive = 2;
         return [WQLHotdogXPC connectWithError:NULL];
     }
     if (![WQLHotdogXPC connectWithError:NULL]) return NO;
-    return [WQLHotdogCarrier ensureWithBM:NULL blob:NULL];
+    // 自研 carrier 能拿到就直接可用；拿不到时看 shim（相册那条路，实测可用）
+    if ([WQLHotdogCarrier ensureWithBM:NULL blob:NULL]) return YES;
+    return [WQLHotdogToken shimAvailable];
 }
 
 + (NSString *)statusLine
@@ -60,8 +62,11 @@ static const NSInteger kModeActive = 2;
 
     NSString *modeName = [self mode] == kModeOff ? @"关闭"
                        : [self mode] == kModeActive ? @"接管" : @"影子";
-    return [NSString stringWithFormat:@"hotd0g：%@（mode=%@）| XPC=%@ | carrier=%@",
-            [self enabled] ? @"启用" : @"禁用", modeName, xpc, [WQLHotdogCarrier stateName]];
+    NSString *token = [WQLHotdogCarrier ensureWithBM:NULL blob:NULL]
+                    ? @"carrier"
+                    : ([WQLHotdogToken shimAvailable] ? @"shim" : [WQLHotdogCarrier stateName]);
+    return [NSString stringWithFormat:@"hotd0g：%@（mode=%@）| XPC=%@ | token=%@",
+            [self enabled] ? @"启用" : @"禁用", modeName, xpc, token];
 }
 
 + (void)reset

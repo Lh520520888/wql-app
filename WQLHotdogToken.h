@@ -17,6 +17,9 @@ typedef NS_ENUM(int64_t, WQLHDStatus) {
 
 + (BOOL)supportsPath:(NSString *)path;
 
+/// shim（hotd0g 官方 Photos 原语）是否可用：用 Containers 下一个真实目录实测，60s 缓存
++ (BOOL)shimAvailable;
+
 /// >0 = sandbox extension handle；<0 = WQLHDStatus
 + (int64_t)tokenForPath:(NSString *)path detail:(NSString *_Nullable *_Nullable)detail;
 

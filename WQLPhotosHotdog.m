@@ -1,6 +1,7 @@
 #import "WQLPhotosHotdog.h"
 #import <dispatch/dispatch.h>
 #import "Hotd0gShim.h"
+#import "WQLLog.h"
 #import "WQLHotdogToken.h"
 #import "WQLHotdog.h"
 #import <dirent.h>
@@ -80,6 +81,7 @@ static BOOL wqp_shim_grant(NSString *path)
     dispatch_once(&once, ^{
         cache = [NSMutableDictionary new];
         lock = [NSRecursiveLock new];
+        hd_set_logger(^(NSString *line) { WQLLogLine(@"[hotd0g] %@", line); });
     });
     NSString *cached = kDCIM;   // 一次 DCIM 授权覆盖其下所有文件
     [lock lock];
@@ -102,6 +104,8 @@ static BOOL wqp_shim_grant(NSString *path)
     }
 
     NSDictionary *r = hd_photos_grant(path);
+    WQLLogLine(@"[hotd0g] photos_grant %@ → ok=%@ err=%@",
+               path.lastPathComponent, r[@"ok"] ?: @NO, r[@"error"] ?: @"-");
     if (![r[@"ok"] boolValue]) return NO;
 
     struct stat st;

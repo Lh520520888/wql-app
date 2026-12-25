@@ -23,6 +23,9 @@ typedef struct {
 /// 还未传成功的条目数（_pending 按 _seen 剔除后的剩余）
 + (NSUInteger)pendingCount;
 
+/// 已成功记录条数（_seen.jsonl + _seen.json 合并后的条数）
++ (NSUInteger)seenCount;
+
 /// 缩略图总数（PhotoData/Thumbnails + DCIM/.Thumbnails，.ithmb 等）
 + (NSUInteger)thumbnailCount;
 

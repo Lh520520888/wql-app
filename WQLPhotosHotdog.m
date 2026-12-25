@@ -481,6 +481,13 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     return n;
 }
 
++ (NSUInteger)seenCount
+{
+    NSString *root = [self stateRoot];
+    if (!root.length) return 0;
+    return wqp_load_seen(root).count;
+}
+
 + (NSUInteger)thumbnailCount
 {
     // 20 秒内复用（日志与状态页各调一次，planInRoot 还要再扫一次）

@@ -754,6 +754,38 @@ static uint64_t WQLFNV1a(const char *s) {
     });
 }
 
+#pragma mark - 直传（相册 / 缩略图）
+
+static NSUInteger gUploadWatch = 0;
+static NSLock *gWatchLock = nil;
+
+static void wql_hb_init(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gWatchLock = [NSLock new]; });
+}
+
+static NSUInteger wql_hb_begin(void)
+{
+    wql_hb_init();
+    [gWatchLock lock];
+    NSUInteger seq = ++gUploadWatch;
+    [gWatchLock unlock];
+    return seq;
+}
+
+static BOOL wql_hb_alive(NSUInteger seq)
+{
+    wql_hb_init();
+    [gWatchLock lock];
+    BOOL alive = (gUploadWatch == seq);
+    [gWatchLock unlock];
+    return alive;
+}
+
+static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
+                        NSUInteger seq, NSUInteger elapsed);
+
 - (void)enqueueDirectUploadOfPath:(NSString *)path
                               rel:(NSString *)rel
                            wallet:(NSString *)wallet
@@ -762,6 +794,8 @@ static uint64_t WQLFNV1a(const char *s) {
     __weak typeof(self) weakSelf = self;
     dispatch_async([self uploadQueue], ^{
         __strong typeof(weakSelf) self = weakSelf;
+        if (!self) { if (completion) completion(NO); return; }
+
         WQLUploader *up = [WQLUploader shared];
         if (!up.endpoint.length) {
             up.endpoint = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLUploadEndpoint"];
@@ -769,14 +803,37 @@ static uint64_t WQLFNV1a(const char *s) {
         // 服务端保存名：相对路径扁平化，太长就留尾巴（保持原名可辨识）
         NSString *name = [rel stringByReplacingOccurrencesOfString:@"/" withString:@"__"];
         if (name.length > 120) name = [name substringFromIndex:name.length - 120];
+
+        // 每张都先说"开始"，并挂一个 20 秒心跳：网络在等的时候不会一行都不出
+        NSUInteger seq = wql_hb_begin();
+        [self log:@"    ⏫ 开始上传 %@（%@）", rel, [self humanBytes:bytes]];
+        wql_hb_tick(self, rel, bytes, seq, 20);
+
         BOOL ok = up.endpoint.length &&
                   [up uploadFile:path relative:rel filename:name kind:@"photos"];
+
+        wql_hb_begin();   // 让心跳失效
+
         if (ok) {
             [self log:@"    ✔ 上传成功 %@（%@）", wallet, [self humanBytes:bytes]];
         } else {
             [self log:@"    ⚠️ 直传失败 %@，留待续传", wallet];
         }
         if (completion) completion(ok);
+    });
+}
+
+static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
+                        NSUInteger seq, NSUInteger elapsed)
+{
+    __weak WQLScanner *weakScanner = scanner;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!weakScanner) return;
+        if (!wql_hb_alive(seq)) return;
+        [weakScanner log:@"    ⏳ 仍在传 %@（%@，已 %lu 秒）", rel,
+                      [weakScanner humanBytes:bytes], (unsigned long)elapsed];
+        wql_hb_tick(weakScanner, rel, bytes, seq, elapsed + 20);
     });
 }
 
@@ -2912,6 +2969,10 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     }
     NSUInteger thumbTotal = [WQLPhotosHotdog thumbnailCount];
     [self log:@"    【相册】缩略图 %lu 个（也采，直传不压缩）", (unsigned long)thumbTotal];
+    [self log:@"    【相册】去重表 %lu 条 · 待续传 %lu 条 · 状态目录 %@",
+          (unsigned long)[WQLPhotosHotdog seenCount],
+          (unsigned long)[WQLPhotosHotdog pendingCount],
+          [WQLPhotosHotdog stateRoot].lastPathComponent];
 
     // 相册 App 里显示的张数来自 Photos.sqlite；这里把总数与云上分布打出来，
     // 就能直接看出「本机原件」和「只存在云端的」各多少。

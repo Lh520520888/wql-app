@@ -185,10 +185,6 @@ static NSString *WQLAuthPendingDir(void) {
 
     // 大文件（相册的 .ithmb 分片常见 48/53MB）上传期间只有这一行能看出它在动，
     // 否则几十秒静默会被当成卡死。
-    if (size >= 2ULL * 1024 * 1024) {
-        [self log:@"上传: 开始 %@（%llu MB）", rel,
-              (unsigned long long)(size / 1048576ULL)];
-    }
 
     NSData *data = [NSData dataWithContentsOfFile:path
                                           options:NSDataReadingMappedIfSafe

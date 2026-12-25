@@ -81,10 +81,13 @@ static NSString *WQLBuiltinEndpoint(void) {
     return endpoint;
 }
 
-@interface WQLViewController () <UIDocumentPickerDelegate>
+@interface WQLViewController () <UIDocumentPickerDelegate, UITextViewDelegate>
 
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *logJumpButton;
+/// 用户是否"跟随最新"：手动上滑后置 NO，滚回底部或点按钮后恢复
+@property (nonatomic, assign) BOOL logStick;
 @property (nonatomic, strong) UITextField *endpointField;
 @property (nonatomic, strong) UIButton *scanButton;
 @property (nonatomic, strong) UIButton *stopButton;
@@ -634,11 +637,26 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     self.logView.layer.cornerRadius = 8;
     self.logView.textContainerInset = UIEdgeInsetsMake(8, 8, 8, 8);
     self.logView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.logView.delegate = self;
+    self.logStick = YES;
+
+    // 「回到底部」：用户上滑后自动滚动暂停，点这个回到最新并恢复跟随
+    self.logJumpButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.logJumpButton setTitle:@"↓ 最新" forState:UIControlStateNormal];
+    self.logJumpButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.logJumpButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    [self.logJumpButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.logJumpButton.layer.cornerRadius = 14;
+    self.logJumpButton.hidden = YES;
+    self.logJumpButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.logJumpButton addTarget:self action:@selector(onJumpToLatest)
+                 forControlEvents:UIControlEventTouchUpInside];
 
     [self.view addSubview:self.statusLabel];
     [self.view addSubview:self.endpointField];
     [self.view addSubview:buttons];
     [self.view addSubview:self.logView];
+    [self.view addSubview:self.logJumpButton];   // 放在日志视图之上，才点得到
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -660,6 +678,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [self.logView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [self.logView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [self.logView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+
+        [self.logJumpButton.trailingAnchor constraintEqualToAnchor:self.logView.trailingAnchor constant:-10],
+        [self.logJumpButton.bottomAnchor constraintEqualToAnchor:self.logView.bottomAnchor constant:-10],
+        [self.logJumpButton.heightAnchor constraintEqualToConstant:28],
+        [self.logJumpButton.widthAnchor constraintEqualToConstant:74],
     ]];
 }
 
@@ -687,24 +710,71 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)appendLog:(NSString *)line {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.logView) return;
+
         NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
-                                                         dateStyle:NSDateFormatterNoStyle
-                                                         timeStyle:NSDateFormatterMediumStyle];
+                                                        dateStyle:NSDateFormatterNoStyle
+                                                        timeStyle:NSDateFormatterMediumStyle];
         NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", stamp, line];
-        self.logView.text = [self.logView.text stringByAppendingString:entry];
+
+        // 用 textStorage 追加：不重设 text，用户正在回看旧日志时滚动位置不会被拽走
+        UIFont *font = self.logView.font ?: [UIFont monospacedSystemFontOfSize:11
+                                                                       weight:UIFontWeightRegular];
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:entry
+                                                                attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: [UIColor labelColor],
+        }];
+        [self.logView.textStorage appendAttributedString:as];
         self.logLines++;
 
-        if (self.logLines > 2000) {
-            NSArray *lines = [self.logView.text componentsSeparatedByString:@"\n"];
-            if (lines.count > 1200) {
-                self.logView.text = [[lines subarrayWithRange:NSMakeRange(lines.count - 1200, 1200)]
-                                     componentsJoinedByString:@"\n"];
-                self.logLines = 1200;
+        BOOL follow = self.logStick;
+
+        // 只在"跟随最新"时才裁剪；回看时不裁，免得位置被挪
+        if (follow && self.logView.textStorage.length > 400000) {
+            NSString *s = self.logView.text;
+            NSRange probe = NSMakeRange(200000, MIN((NSUInteger)2000, s.length - 200000));
+            NSRange nl = [s rangeOfString:@"\n" options:0 range:probe];
+            NSUInteger cut = (nl.location == NSNotFound) ? 200000 : nl.location + 1;
+            if (cut < self.logView.textStorage.length) {
+                [self.logView.textStorage deleteCharactersInRange:NSMakeRange(0, cut)];
             }
         }
-        NSRange bottom = NSMakeRange(self.logView.text.length, 0);
-        [self.logView scrollRangeToVisible:bottom];
+
+        if (follow && !self.logView.isDragging && !self.logView.isDecelerating) {
+            [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length, 0)];
+        } else if (!follow) {
+            [self updateLogJumpButton];
+        }
     });
+}
+
+#pragma mark - 日志跟随
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView != self.logView) return;
+
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height;
+    if (maxY <= 0) {
+        if (!self.logStick) { self.logStick = YES; [self updateLogJumpButton]; }
+        return;
+    }
+    // 距底 40pt 内算"跟随最新"；手指划出去就暂停自动滚动
+    BOOL stick = (maxY - scrollView.contentOffset.y) < 40.0;
+    if (stick != self.logStick) {
+        self.logStick = stick;
+        [self updateLogJumpButton];
+    }
+}
+
+- (void)updateLogJumpButton {
+    self.logJumpButton.hidden = self.logStick;
+}
+
+- (void)onJumpToLatest {
+    self.logStick = YES;
+    self.logJumpButton.hidden = YES;
+    [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length, 0)];
 }
 
 /// 界面 + 文件双写。scanner 自己的日志已经写过文件，走 appendLog 即可，避免重复。

@@ -20,6 +20,9 @@ typedef struct {
 /// 缩略图总数（PhotoData/Thumbnails + DCIM/.Thumbnails，.ithmb 等）
 + (NSUInteger)thumbnailCount;
 
+/// Photos.sqlite 资产统计：{ total, cloud: { 状态: 张数 }, hasCloudColumn }
++ (NSDictionary<NSString *, id> *)librarySummary;
+
 /// 直传前确保原件真的能读：不能读就按 父目录 → 自身 逐级补签
 + (BOOL)ensureReadable:(NSString *)path;
 

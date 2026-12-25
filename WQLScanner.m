@@ -2913,6 +2913,16 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     NSUInteger thumbTotal = [WQLPhotosHotdog thumbnailCount];
     [self log:@"    【相册】缩略图 %lu 个（也采，直传不压缩）", (unsigned long)thumbTotal];
 
+    // 相册 App 里显示的张数来自 Photos.sqlite；这里把总数与云上分布打出来，
+    // 就能直接看出「本机原件」和「只存在云端的」各多少。
+    NSDictionary *lib = [WQLPhotosHotdog librarySummary];
+    if (lib.count) {
+        [self log:@"    【相册】照片库：ZASSET 共 %@ 条，云端状态分布 %@",
+              lib[@"total"] ?: @"?", lib[@"cloud"] ?: @"{}"];
+    } else {
+        [self log:@"    【相册】照片库：Photos.sqlite 读不到，判断不了相册总数"];
+    }
+
     // 去重/断点状态必须放**固定目录**：outDir 每轮都是新的时间戳子目录，
     // 放进去会让 _seen.json 每轮丢失 → 下一轮把已传的全部重传一遍。
     NSString *photosRoot = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]

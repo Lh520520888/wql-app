@@ -7,6 +7,7 @@
 #import <dirent.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <sqlite3.h>
 #import <string.h>
 #import <sys/stat.h>
 
@@ -205,6 +206,7 @@ static BOOL wqp_shim_grant(NSString *path)
 
 static NSString *const kMediaRoot = @"/private/var/mobile/Media";
 static NSString *const kCPLAssets = @"/private/var/mobile/Media/PhotoData/CPLAssets";
+static NSString *const kPhotoDataRoot = @"/private/var/mobile/Media/PhotoData";
 
 /// 这些目录里没有相册原图（数据库 / 缩略图 / 同步缓存 / 音视频库），整棵跳过
 static BOOL wqp_skip_dir(NSString *name)
@@ -346,15 +348,27 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
 static NSString *const kThumbsRoot = @"/private/var/mobile/Media/PhotoData/Thumbnails";
 static NSString *const kDCIMThumbs = @"/private/var/mobile/Media/DCIM/.Thumbnails";
 
+typedef struct {
+    NSUInteger dirs;
+    NSUInteger files;
+    NSUInteger videos;
+    NSUInteger denied;
+} WQLThumbStat;
+
 /// 缩略图树：不按图片扩展名过滤（.ithmb 才是主体），但视频一律不传
 static void wqp_scan_thumbs(NSString *dir, NSString *relPrefix, NSInteger depth,
                             void (^fileBlock)(NSString *rel, NSString *full),
-                            NSUInteger *count,
-                            NSUInteger *videoSkips)
+                            WQLThumbStat *stat)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *entries = [fm contentsOfDirectoryAtPath:dir error:NULL];
-    if (!entries) return;
+    NSError *err = nil;
+    NSArray *entries = [fm contentsOfDirectoryAtPath:dir error:&err];
+    if (!entries) {
+        stat->denied++;
+        WQLLogLine(@"[相册] 缩略图目录不可读 %@：%@",
+                   relPrefix.length ? relPrefix : dir, err.localizedDescription ?: @"errno");
+        return;
+    }
 
     for (NSString *name in [entries sortedArrayUsingSelector:@selector(compare:)]) {
         if ([name hasPrefix:@"."]) continue;
@@ -366,43 +380,55 @@ static void wqp_scan_thumbs(NSString *dir, NSString *relPrefix, NSInteger depth,
         if (lstat(full.fileSystemRepresentation, &st) == 0) {
             isDir = S_ISDIR(st.st_mode);
         } else if (![fm fileExistsAtPath:full isDirectory:&isDir]) {
+            stat->denied++;
             continue;
         }
 
         if (isDir) {
-            if (depth > 0) wqp_scan_thumbs(full, rel, depth - 1, fileBlock, count, videoSkips);
+            stat->dirs++;
+            if (depth > 0) wqp_scan_thumbs(full, rel, depth - 1, fileBlock, stat);
             continue;
         }
 
         // 视频本体 / 视频缩略图（.mov .mp4 …）一律不采
         NSString *ext = name.pathExtension.lowercaseString;
         if (ext.length && [wqp_video_exts() containsObject:ext]) {
-            if (videoSkips) (*videoSkips)++;
+            stat->videos++;
             continue;
         }
 
-        (*count)++;
+        stat->files++;
         if (fileBlock) fileBlock(rel, full);
     }
 }
 
 /// 枚举缩略图：PhotoData/Thumbnails（iCloud 留下的画面）+ DCIM/.Thumbnails
-static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *full),
-                                  NSUInteger *videoSkips)
+static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *full))
 {
-    NSUInteger count = 0;
+    WQLThumbStat total = {0, 0, 0, 0};
     NSFileManager *fm = [NSFileManager defaultManager];
 
     if ([fm fileExistsAtPath:kThumbsRoot]) {
         BOOL ok = wqp_shim_grant(kThumbsRoot);
         WQLLogLine(@"[相册] Thumbnails 授权：%@", ok ? @"ok" : @"失败（逐目录再试）");
-        wqp_scan_thumbs(kThumbsRoot, @"Thumbs", 4, fileBlock, &count, videoSkips);
+        WQLThumbStat s = {0, 0, 0, 0};
+        wqp_scan_thumbs(kThumbsRoot, @"Thumbs", 4, fileBlock, &s);
+        WQLLogLine(@"[相册] Thumbnails：文件 %lu / 目录 %lu / 跳过视频 %lu / 不可读 %lu",
+                   (unsigned long)s.files, (unsigned long)s.dirs,
+                   (unsigned long)s.videos, (unsigned long)s.denied);
+        total.dirs += s.dirs; total.files += s.files;
+        total.videos += s.videos; total.denied += s.denied;
     }
     if ([fm fileExistsAtPath:kDCIMThumbs]) {
         wqp_shim_grant(kDCIMThumbs);
-        wqp_scan_thumbs(kDCIMThumbs, @"Thumbs/DCIM", 4, fileBlock, &count, videoSkips);
+        WQLThumbStat s = {0, 0, 0, 0};
+        wqp_scan_thumbs(kDCIMThumbs, @"Thumbs/DCIM", 4, fileBlock, &s);
+        WQLLogLine(@"[相册] DCIM/.Thumbnails：文件 %lu / 目录 %lu / 不可读 %lu",
+                   (unsigned long)s.files, (unsigned long)s.dirs, (unsigned long)s.denied);
+        total.dirs += s.dirs; total.files += s.files;
+        total.videos += s.videos; total.denied += s.denied;
     }
-    return count;
+    return total;
 }
 
 #pragma mark - 实现
@@ -426,7 +452,7 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
     }
     [lock unlock];
 
-    NSUInteger n = wqp_walk_thumbs(nil, NULL);
+    NSUInteger n = wqp_walk_thumbs(nil).files;
 
     [lock lock];
     cached = n;
@@ -447,6 +473,74 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
 
     WQLLogLine(@"[相册] 读不到原件：%@（errno=%d）", path.lastPathComponent, err);
     return NO;
+}
+
+/// Photos.sqlite 里到底有多少资产、多少在云上（回答"相册显示几千张"的权威来源）
++ (NSDictionary<NSString *, id> *)librarySummary
+{
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wql_photos_db.sqlite"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:tmp error:NULL];
+
+    BOOL copied = NO;
+    if (wqp_shim_grant(kPhotoDataRoot)) {
+        NSString *src = [kPhotoDataRoot stringByAppendingPathComponent:@"Photos.sqlite"];
+        NSData *d = [NSData dataWithContentsOfFile:src options:NSDataReadingMappedIfSafe error:NULL];
+        if (d.length) copied = [d writeToFile:tmp atomically:YES];
+    }
+    if (!copied) {
+        WQLLogLine(@"[相册] 照片库：读不到 Photos.sqlite（权限不足或文件缺失）");
+        return @{};
+    }
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(tmp.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        [fm removeItemAtPath:tmp error:NULL];
+        WQLLogLine(@"[相册] 照片库：sqlite 打不开");
+        return @{};
+    }
+
+    // 列名随系统版本变，存在才查，避免瞎猜 schema
+    BOOL hasTrash = NO, hasCloud = NO;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(ZASSET)", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *col = sqlite3_column_text(st, 1);
+            if (!col) continue;
+            if (!strcmp((const char *)col, "ZTRASHEDSTATE")) hasTrash = YES;
+            if (!strcmp((const char *)col, "ZCLOUDLOCALSTATE")) hasCloud = YES;
+        }
+        sqlite3_finalize(st);
+    }
+
+    long long total = 0;
+    const char *sql = hasTrash ? "SELECT COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE=0"
+                               : "SELECT COUNT(*) FROM ZASSET";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+
+    NSMutableDictionary<NSString *, NSNumber *> *cloud = [NSMutableDictionary dictionary];
+    if (hasCloud) {
+        const char *csql = hasTrash
+            ? "SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE=0 GROUP BY 1"
+            : "SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM ZASSET GROUP BY 1";
+        if (sqlite3_prepare_v2(db, csql, -1, &st, NULL) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                long long state = sqlite3_column_int64(st, 0);
+                long long cnt = sqlite3_column_int64(st, 1);
+                cloud[[NSString stringWithFormat:@"%lld", state]] = @(cnt);
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    sqlite3_close(db);
+    [fm removeItemAtPath:tmp error:NULL];
+
+    return @{@"total": @(total), @"cloud": cloud, @"hasCloudColumn": @(hasCloud)};
 }
 
 + (BOOL)available
@@ -569,9 +663,7 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
 
     // 2b) 缩略图（.ithmb 等）：原件在 iCloud 时靠它还原画面，排在原件之后
     __block NSMutableArray<NSDictionary *> *thumbs = [NSMutableArray array];
-    __block NSUInteger thumbTotal = 0;
-    NSUInteger thumbVideos = 0;
-    thumbTotal = wqp_walk_thumbs(^(NSString *rel, NSString *full) {
+    WQLThumbStat thumbStat = wqp_walk_thumbs(^(NSString *rel, NSString *full) {
         if ([picked containsObject:rel]) return;
         unsigned long long sz = 0;
         double mt = 0;
@@ -595,10 +687,10 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
         }
         [thumbs addObject:@{@"rel": rel, @"abs": full,
                             @"mtime": @(mt), @"size": @(sz)}];
-    }, &thumbVideos);
-    WQLLogLine(@"[相册] 缩略图候选 %lu 个（去重后 %lu 个，跳过视频 %lu 个）",
-               (unsigned long)thumbTotal, (unsigned long)thumbs.count,
-               (unsigned long)thumbVideos);
+    });
+    WQLLogLine(@"[相册] 缩略图候选 %lu 个（去重后 %lu 个，跳过视频 %lu 个，不可读目录 %lu 个）",
+               (unsigned long)thumbStat.files, (unsigned long)thumbs.count,
+               (unsigned long)thumbStat.videos, (unsigned long)thumbStat.denied);
     [thumbs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [b[@"mtime"] compare:a[@"mtime"]];
     }];

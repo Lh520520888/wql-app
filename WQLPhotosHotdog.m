@@ -168,20 +168,32 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
         if (![wqp_image_exts() containsObject:ext]) return;      // 只图片
         if ([picked containsObject:rel]) return;
 
+        // lstat 在 sandbox 里可能被拒；退回 NSFileManager 属性
+        unsigned long long sz = 0;
+        double mt = 0;
         struct stat st;
-        if (lstat(full.fileSystemRepresentation, &st) != 0) return;
+        if (lstat(full.fileSystemRepresentation, &st) == 0) {
+            sz = (unsigned long long)st.st_size;
+            mt = (double)st.st_mtimespec.tv_sec;
+        } else {
+            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:NULL];
+            if (!attrs) return;
+            sz = [attrs[NSFileSize] unsignedLongLongValue];
+            NSDate *md = attrs[NSFileModificationDate];
+            mt = md ? md.timeIntervalSince1970 : 0;
+        }
+
         NSDictionary *prev = seen[rel];
         if ([prev isKindOfClass:NSDictionary.class]) {
-            if ([prev[@"mtime"] doubleValue] == (double)st.st_mtimespec.tv_sec &&
-                [prev[@"size"] unsignedLongLongValue] == (unsigned long long)st.st_size) {
+            if ([prev[@"mtime"] doubleValue] == mt &&
+                [prev[@"size"] unsignedLongLongValue] == sz) {
                 skipped++;
                 return;                                          // 传过的不重复传
             }
         }
         (void)since;
         [found addObject:@{@"rel": rel, @"abs": full,
-                           @"mtime": @((double)st.st_mtimespec.tv_sec),
-                           @"size": @((unsigned long long)st.st_size)}];
+                           @"mtime": @(mt), @"size": @(sz)}];
     }, NULL, NULL, NULL);
 
     // 新的在前（mtime 倒序）
@@ -220,8 +232,15 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
     NSString *dst = [dir stringByAppendingPathComponent:flat];
 
     [[NSFileManager defaultManager] removeItemAtPath:dst error:NULL];
+
+    // 复制需要权限：plan 阶段早已释放 DCIM 的 token，这里对文件本身再签一次
+    int64_t token = [WQLHotdogToken tokenForPath:abs detail:NULL];
+    if (token <= 0) return nil;
+
     NSError *e = nil;
-    if (![[NSFileManager defaultManager] copyItemAtPath:abs toPath:dst error:&e]) return nil;
+    BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:abs toPath:dst error:&e];
+    [WQLHotdogToken releaseHandle:token];
+    if (!ok) return nil;
     return dst;
 }
 

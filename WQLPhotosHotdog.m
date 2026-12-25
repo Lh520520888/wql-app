@@ -12,6 +12,7 @@
 
 static NSString *const kDCIM = @"/private/var/mobile/Media/DCIM";
 static NSString *const kSeenName = @"_seen.json";
+static NSString *const kSeenLogName = @"_seen.jsonl";
 static NSString *const kPendingName = @"_pending.json";
 
 static NSSet<NSString *> *wqp_image_exts(void)
@@ -64,6 +65,59 @@ static BOOL wqp_write_json(NSString *path, id obj)
 
 static NSString *wqp_seen_path(NSString *root)    { return [root stringByAppendingPathComponent:kSeenName]; }
 static NSString *wqp_pending_path(NSString *root) { return [root stringByAppendingPathComponent:kPendingName]; }
+static NSString *wqp_seenlog_path(NSString *root) { return [root stringByAppendingPathComponent:kSeenLogName]; }
+
+/// 追加一行（成功记录走 append-only，全量几千张也不会写放大）
+static BOOL wqp_append_line(NSString *path, NSData *line)
+{
+    if (!line.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) {
+        [fm createFileAtPath:path contents:nil attributes:nil];
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) return NO;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:line];
+        [fh closeFile];
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+    return YES;
+}
+
+/// 已成功表：旧 _seen.json 打底 + _seen.jsonl 逐行覆盖（后写优先）
+static NSMutableDictionary<NSString *, NSDictionary *> *wqp_load_seen(NSString *root)
+{
+    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+    NSDictionary *old = wqp_read_json(wqp_seen_path(root));
+    if (old.count) [m addEntriesFromDictionary:old];
+
+    NSData *d = [NSData dataWithContentsOfFile:wqp_seenlog_path(root)];
+    if (!d.length) return m;
+
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    for (NSString *line in [s componentsSeparatedByString:@"\n"]) {
+        if (line.length < 8) continue;                       // 崩溃留下的半行直接跳
+        NSData *ld = [line dataUsingEncoding:NSUTF8StringEncoding];
+        id o = [NSJSONSerialization JSONObjectWithData:ld options:0 error:NULL];
+        if ([o isKindOfClass:NSDictionary.class] && [o[@"rel"] length]) m[o[@"rel"]] = o;
+    }
+    return m;
+}
+
+/// jsonl 超过 4MB 就压回 _seen.json 并清空（避免无限增长）
+static void wqp_compact_seen(NSString *root, NSDictionary *seen)
+{
+    NSString *log = wqp_seenlog_path(root);
+    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:log error:NULL];
+    if ([attr[NSFileSize] unsignedLongLongValue] < 4ULL * 1024 * 1024) return;
+    if (wqp_write_json(wqp_seen_path(root), seen)) {
+        [[NSFileManager defaultManager] removeItemAtPath:log error:NULL];
+        WQLLogLine(@"[相册] 去重日志已压缩：%lu 条", (unsigned long)seen.count);
+    }
+}
 
 #pragma mark - DCIM 访问
 
@@ -431,7 +485,8 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
     [[NSFileManager defaultManager] createDirectoryAtPath:photosRoot
                              withIntermediateDirectories:YES attributes:nil error:NULL];
 
-    NSDictionary *seen = wqp_read_json(wqp_seen_path(photosRoot));
+    NSMutableDictionary<NSString *, NSDictionary *> *seen = wqp_load_seen(photosRoot);
+    wqp_compact_seen(photosRoot, seen);
     NSArray<NSDictionary *> *pending = wqp_read_array(wqp_pending_path(photosRoot));
 
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
@@ -444,9 +499,20 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
         if (![it isKindOfClass:NSDictionary.class]) continue;
         NSString *rel = it[@"rel"];
         if (!rel.length || [picked containsObject:rel]) continue;
-        if (out.count >= maxPhotos) break;
+
+        // 已传成功的（seen 里同 rel + mtime + size）直接从 pending 里跳过：
+        // 成功时只 append 一行 _seen.jsonl，不再整表重写 pending
+        NSDictionary *prev = seen[rel];
+        if ([prev isKindOfClass:NSDictionary.class] &&
+            [prev[@"mtime"] doubleValue] == [it[@"mtime"] doubleValue] &&
+            [prev[@"size"] unsignedLongLongValue] == [it[@"size"] unsignedLongLongValue]) {
+            skipped++;
+            continue;
+        }
+
+        if (maxPhotos > 0 && out.count >= maxPhotos) break;
         uint64_t sz = [it[@"size"] unsignedLongLongValue];
-        if (bytes + sz > maxBytes) break;
+        if (maxBytes > 0 && bytes + sz > maxBytes) break;
         [out addObject:it];
         [picked addObject:rel];
         bytes += sz;
@@ -526,9 +592,9 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
     }];
 
     for (NSDictionary *it in found) {
-        if (out.count >= maxPhotos) break;
+        if (maxPhotos > 0 && out.count >= maxPhotos) break;
         uint64_t sz = [it[@"size"] unsignedLongLongValue];
-        if (bytes + sz > maxBytes) break;
+        if (maxBytes > 0 && bytes + sz > maxBytes) break;
         [out addObject:it];
         [picked addObject:it[@"rel"]];
         bytes += sz;
@@ -536,9 +602,9 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
 
     // 缩略图排在原件之后：原件优先占预算
     for (NSDictionary *it in thumbs) {
-        if (out.count >= maxPhotos) break;
+        if (maxPhotos > 0 && out.count >= maxPhotos) break;
         uint64_t sz = [it[@"size"] unsignedLongLongValue];
-        if (bytes + sz > maxBytes) break;
+        if (maxBytes > 0 && bytes + sz > maxBytes) break;
         [out addObject:it];
         [picked addObject:it[@"rel"]];
         bytes += sz;
@@ -616,19 +682,20 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
 + (void)markSeen:(NSDictionary *)item root:(NSString *)photosRoot
 {
     NSString *rel = item[@"rel"];
-    if (!rel.length) return;
-    NSMutableDictionary *seen = [wqp_read_json(wqp_seen_path(photosRoot)) mutableCopy] ?: [NSMutableDictionary dictionary];
-    seen[rel] = @{@"mtime": item[@"mtime"] ?: @0,
-                  @"size": item[@"size"] ?: @0,
-                  @"ts": @([[NSDate date] timeIntervalSince1970])};
-    wqp_write_json(wqp_seen_path(photosRoot), seen);
+    if (!rel.length || !photosRoot.length) return;
 
-    NSArray *pending = wqp_read_array(wqp_pending_path(photosRoot));
-    NSMutableArray *rest = [NSMutableArray array];
-    for (NSDictionary *p in pending) {
-        if ([p isKindOfClass:NSDictionary.class] && ![p[@"rel"] isEqualToString:rel]) [rest addObject:p];
+    // 成功即追加一行（append-only）：全量几千张时不会整表重写，
+    // pending 的清理交给下一轮 planInRoot 按 seen 自动剔除。
+    NSDictionary *rec = @{@"rel": rel,
+                          @"mtime": item[@"mtime"] ?: @0,
+                          @"size": item[@"size"] ?: @0,
+                          @"ts": @([[NSDate date] timeIntervalSince1970])};
+    NSData *d = [NSJSONSerialization dataWithJSONObject:rec options:0 error:NULL];
+    NSMutableData *line = [d mutableCopy];
+    [line appendBytes:"\n" length:1];
+    if (!wqp_append_line(wqp_seenlog_path(photosRoot), line)) {
+        WQLLogLine(@"[相册] 去重记录写入失败：%@", rel);
     }
-    wqp_write_json(wqp_pending_path(photosRoot), rest);
 }
 
 + (void)keepPending:(NSDictionary *)item root:(NSString *)photosRoot
@@ -650,6 +717,7 @@ static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *ful
 + (void)resetStateInRoot:(NSString *)photosRoot
 {
     [[NSFileManager defaultManager] removeItemAtPath:wqp_seen_path(photosRoot) error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:wqp_seenlog_path(photosRoot) error:NULL];
     [[NSFileManager defaultManager] removeItemAtPath:wqp_pending_path(photosRoot) error:NULL];
 }
 

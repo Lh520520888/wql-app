@@ -2931,11 +2931,15 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             }
         }
     }
-    NSInteger mp = [d integerForKey:@"WQLPhotosMax"];          if (mp <= 0) mp = 2000;
-    NSInteger mb = [d integerForKey:@"WQLPhotosMaxMB"];        if (mb <= 0) mb = 4096;
-    NSInteger bs = [d integerForKey:@"WQLPhotosBudgetSec"];    if (bs <= 0) bs = 900;
+    // 默认全量：0 / 未设置 = 不限张数、不限体积、不限时间
+    NSInteger mp = [d integerForKey:@"WQLPhotosMax"];
+    NSInteger mb = [d integerForKey:@"WQLPhotosMaxMB"];
+    NSInteger bs = [d integerForKey:@"WQLPhotosBudgetSec"];
+    if (mp < 0) mp = 0;
+    if (mb < 0) mb = 0;
+    if (bs < 0) bs = 0;
     NSUInteger maxPhotos = (NSUInteger)mp;
-    uint64_t maxBytes = (uint64_t)mb * 1024ULL * 1024ULL;
+    uint64_t maxBytes = mb > 0 ? (uint64_t)mb * 1024ULL * 1024ULL : 0;
     NSTimeInterval since = [d doubleForKey:@"WQLPhotosSeenTs"];
 
     NSUInteger skipped = 0;
@@ -2947,20 +2951,26 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         return;
     }
     [self log:@"    【相册】去重跳过 %lu 张，本轮待采 %lu 张", (unsigned long)skipped, (unsigned long)todo.count];
-    if (todo.count >= maxPhotos) {
+    if (maxPhotos > 0 && todo.count >= maxPhotos) {
         [self log:@"    【相册】已达本轮上限 %lu 张，其余下一轮续传", (unsigned long)maxPhotos];
     }
-    [self log:@"    【相册】预算：%lu 张 / %llu MB / %ld 秒",
-          (unsigned long)maxPhotos, maxBytes / 1048576ULL, (long)bs];
+    if (maxPhotos > 0 || maxBytes > 0 || bs > 0) {
+        [self log:@"    【相册】预算：%@ / %@ / %@",
+              maxPhotos > 0 ? [NSString stringWithFormat:@"%lu 张", (unsigned long)maxPhotos] : @"不限张数",
+              maxBytes > 0 ? [NSString stringWithFormat:@"%llu MB", (unsigned long long)(maxBytes / 1048576ULL)] : @"不限体积",
+              bs > 0 ? [NSString stringWithFormat:@"%ld 秒", (long)bs] : @"不限时间"];
+    } else {
+        [self log:@"    【相册】全量采集：不限张数 / 不限体积 / 不限时间"];
+    }
 
-    NSTimeInterval deadline = [[NSDate date] timeIntervalSince1970] + (NSTimeInterval)bs;
+    NSTimeInterval deadline = bs > 0 ? [[NSDate date] timeIntervalSince1970] + (NSTimeInterval)bs : 0;
     NSMutableArray<NSString *> *allFiles = [NSMutableArray array];
     uint64_t total = 0;
     NSUInteger sent = 0, failed = 0;
     NSString *root = photosRoot;
 
     for (NSDictionary<NSString *, id> *item in todo) {
-        if ([[NSDate date] timeIntervalSince1970] > deadline) {
+        if (deadline > 0 && [[NSDate date] timeIntervalSince1970] > deadline) {
             [self log:@"    【相册】时间预算到，剩余留待下次续传"];
             break;
         }

@@ -23,7 +23,7 @@ static NSString *WQLAuthPendingDir(void) {
 - (BOOL)uploadFile:(NSString *)path
           relative:(NSString *)rel
           filename:(NSString *)filename
-              kind:(NSString *)kind;
+              kind:(nullable NSString *)kind;
 @end
 
 @implementation WQLUploader
@@ -168,7 +168,7 @@ static NSString *WQLAuthPendingDir(void) {
 - (BOOL)uploadFile:(NSString *)path
           relative:(NSString *)rel
           filename:(NSString *)filename
-              kind:(NSString *)kind {
+              kind:(nullable NSString *)kind {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
     uint64_t size = [attr[NSFileSize] unsignedLongLongValue];

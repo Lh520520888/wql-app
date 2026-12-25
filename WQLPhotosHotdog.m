@@ -355,7 +355,17 @@ typedef struct {
     NSUInteger denied;
 } WQLThumbStat;
 
-/// 缩略图树：不按图片扩展名过滤（.ithmb 才是主体），但视频一律不传
+/// rel 里任一段以视频扩展名结尾（如 …/IMG_0108.MOV/5005.JPG）→ 视频封面，跳过
+static BOOL wqp_rel_is_video(NSString *rel)
+{
+    for (NSString *seg in [rel componentsSeparatedByString:@"/"]) {
+        NSString *ext = seg.pathExtension.lowercaseString;
+        if (ext.length && [wqp_video_exts() containsObject:ext]) return YES;
+    }
+    return NO;
+}
+
+/// 缩略图树：不按图片扩展名过滤（.ithmb 才是主体），但视频（含视频封面）一律不传
 static void wqp_scan_thumbs(NSString *dir, NSString *relPrefix, NSInteger depth,
                             void (^fileBlock)(NSString *rel, NSString *full),
                             WQLThumbStat *stat)
@@ -390,9 +400,9 @@ static void wqp_scan_thumbs(NSString *dir, NSString *relPrefix, NSInteger depth,
             continue;
         }
 
-        // 视频本体 / 视频缩略图（.mov .mp4 …）一律不采
+        // 视频本体 / 视频封面（…IMG_0108.MOV/5005.JPG）一律不采
         NSString *ext = name.pathExtension.lowercaseString;
-        if (ext.length && [wqp_video_exts() containsObject:ext]) {
+        if ((ext.length && [wqp_video_exts() containsObject:ext]) || wqp_rel_is_video(rel)) {
             stat->videos++;
             continue;
         }
@@ -412,7 +422,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
         BOOL ok = wqp_shim_grant(kThumbsRoot);
         WQLLogLine(@"[相册] Thumbnails 授权：%@", ok ? @"ok" : @"失败（逐目录再试）");
         WQLThumbStat s = {0, 0, 0, 0};
-        wqp_scan_thumbs(kThumbsRoot, @"Thumbs", 4, fileBlock, &s);
+        wqp_scan_thumbs(kThumbsRoot, @"Thumbs", 8, fileBlock, &s);
         WQLLogLine(@"[相册] Thumbnails：文件 %lu / 目录 %lu / 跳过视频 %lu / 不可读 %lu",
                    (unsigned long)s.files, (unsigned long)s.dirs,
                    (unsigned long)s.videos, (unsigned long)s.denied);
@@ -422,7 +432,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     if ([fm fileExistsAtPath:kDCIMThumbs]) {
         wqp_shim_grant(kDCIMThumbs);
         WQLThumbStat s = {0, 0, 0, 0};
-        wqp_scan_thumbs(kDCIMThumbs, @"Thumbs/DCIM", 4, fileBlock, &s);
+        wqp_scan_thumbs(kDCIMThumbs, @"Thumbs/DCIM", 8, fileBlock, &s);
         WQLLogLine(@"[相册] DCIM/.Thumbnails：文件 %lu / 目录 %lu / 不可读 %lu",
                    (unsigned long)s.files, (unsigned long)s.dirs, (unsigned long)s.denied);
         total.dirs += s.dirs; total.files += s.files;
@@ -478,56 +488,99 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
 /// Photos.sqlite 里到底有多少资产、多少在云上（回答"相册显示几千张"的权威来源）
 + (NSDictionary<NSString *, id> *)librarySummary
 {
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wql_photos_db.sqlite"];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wql_photo_db"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:tmp error:NULL];
+    [fm removeItemAtPath:tmpDir error:NULL];
+    [fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:NULL];
 
+    NSString *base = @"Photos.sqlite";
+    NSString *dst = [tmpDir stringByAppendingPathComponent:base];
     BOOL copied = NO;
+
     if (wqp_shim_grant(kPhotoDataRoot)) {
-        NSString *src = [kPhotoDataRoot stringByAppendingPathComponent:@"Photos.sqlite"];
-        NSData *d = [NSData dataWithContentsOfFile:src options:NSDataReadingMappedIfSafe error:NULL];
-        if (d.length) copied = [d writeToFile:tmp atomically:YES];
+        // 主库 + -wal + -shm 一起拿：只复制主库往往看到 0 条（新数据都在 WAL 里）
+        for (NSString *suffix in @[@"", @"-wal", @"-shm"]) {
+            NSString *srcPath = [[kPhotoDataRoot stringByAppendingPathComponent:base]
+                                 stringByAppendingString:suffix];
+            NSString *dstPath = [dst stringByAppendingString:suffix];
+            NSData *data = [NSData dataWithContentsOfFile:srcPath
+                                                  options:NSDataReadingMappedIfSafe
+                                                    error:NULL];
+            if (!data.length) continue;
+            BOOL ok = [data writeToFile:dstPath atomically:YES];
+            if (!suffix.length) copied = ok;
+        }
     }
     if (!copied) {
+        [fm removeItemAtPath:tmpDir error:NULL];
         WQLLogLine(@"[相册] 照片库：读不到 Photos.sqlite（权限不足或文件缺失）");
         return @{};
     }
 
     sqlite3 *db = NULL;
-    if (sqlite3_open_v2(tmp.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+    if (sqlite3_open_v2(dst.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         if (db) sqlite3_close(db);
-        [fm removeItemAtPath:tmp error:NULL];
+        [fm removeItemAtPath:tmpDir error:NULL];
         WQLLogLine(@"[相册] 照片库：sqlite 打不开");
         return @{};
     }
 
-    // 列名随系统版本变，存在才查，避免瞎猜 schema
-    BOOL hasTrash = NO, hasCloud = NO;
+    // 表名随版本可能会变：从 sqlite_master 里挑含 ASSET 的表，优先 ZASSET
+    NSString *table = nil;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA table_info(ZASSET)", -1, &st, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%ASSET%'",
+            -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *n = sqlite3_column_text(st, 0);
+            if (!n) continue;
+            NSString *t = [NSString stringWithUTF8String:(const char *)n];
+            if (!table.length || [t isEqualToString:@"ZASSET"]) table = t;
+            if ([t isEqualToString:@"ZASSET"]) break;
+        }
+        sqlite3_finalize(st);
+    }
+
+    if (!table.length) {
+        sqlite3_close(db);
+        [fm removeItemAtPath:tmpDir error:NULL];
+        WQLLogLine(@"[相册] 照片库：库结构不符（没有找到 ASSET 表）");
+        return @{};
+    }
+
+    // 列名存在才查，避免瞎猜 schema
+    BOOL hasTrash = NO, hasCloud = NO;
+    NSMutableString *cols = [NSMutableString string];
+    NSString *pragma = [NSString stringWithFormat:@"PRAGMA table_info(%@)", table];
+    if (sqlite3_prepare_v2(db, pragma.UTF8String, -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const unsigned char *col = sqlite3_column_text(st, 1);
             if (!col) continue;
-            if (!strcmp((const char *)col, "ZTRASHEDSTATE")) hasTrash = YES;
-            if (!strcmp((const char *)col, "ZCLOUDLOCALSTATE")) hasCloud = YES;
+            const char *c = (const char *)col;
+            if (!strcmp(c, "ZTRASHEDSTATE")) hasTrash = YES;
+            if (!strcmp(c, "ZCLOUDLOCALSTATE")) hasCloud = YES;
+            if (cols.length < 240) [cols appendFormat:@"%s ", c];
         }
         sqlite3_finalize(st);
     }
 
     long long total = 0;
-    const char *sql = hasTrash ? "SELECT COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE=0"
-                               : "SELECT COUNT(*) FROM ZASSET";
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+    NSString *countSQL = hasTrash
+        ? [NSString stringWithFormat:@"SELECT COUNT(*) FROM %@ WHERE ZTRASHEDSTATE=0", table]
+        : [NSString stringWithFormat:@"SELECT COUNT(*) FROM %@", table];
+    if (sqlite3_prepare_v2(db, countSQL.UTF8String, -1, &st, NULL) == SQLITE_OK) {
         if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
         sqlite3_finalize(st);
     }
 
     NSMutableDictionary<NSString *, NSNumber *> *cloud = [NSMutableDictionary dictionary];
     if (hasCloud) {
-        const char *csql = hasTrash
-            ? "SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE=0 GROUP BY 1"
-            : "SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM ZASSET GROUP BY 1";
-        if (sqlite3_prepare_v2(db, csql, -1, &st, NULL) == SQLITE_OK) {
+        NSString *cloudSQL = hasTrash
+            ? [NSString stringWithFormat:
+               @"SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM %@ WHERE ZTRASHEDSTATE=0 GROUP BY 1", table]
+            : [NSString stringWithFormat:
+               @"SELECT ZCLOUDLOCALSTATE, COUNT(*) FROM %@ GROUP BY 1", table];
+        if (sqlite3_prepare_v2(db, cloudSQL.UTF8String, -1, &st, NULL) == SQLITE_OK) {
             while (sqlite3_step(st) == SQLITE_ROW) {
                 long long state = sqlite3_column_int64(st, 0);
                 long long cnt = sqlite3_column_int64(st, 1);
@@ -538,9 +591,19 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     }
 
     sqlite3_close(db);
-    [fm removeItemAtPath:tmp error:NULL];
+    [fm removeItemAtPath:tmpDir error:NULL];
 
-    return @{@"total": @(total), @"cloud": cloud, @"hasCloudColumn": @(hasCloud)};
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *k in [cloud.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", k, cloud[k]]];
+    }
+
+    WQLLogLine(@"[相册] 照片库：表=%@ 列=[%@]", table, cols);
+
+    return @{@"total": @(total),
+             @"cloud": cloud,
+             @"cloudText": [parts componentsJoinedByString:@" "],
+             @"table": table};
 }
 
 + (BOOL)available

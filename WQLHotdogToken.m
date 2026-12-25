@@ -340,7 +340,14 @@ static int64_t wqt_token_for(NSString *path, int depth)
         h = [self tokenForPath:c detail:NULL];
         if (h <= 0) return nil;
         d = opendir(c.fileSystemRepresentation);
-        if (!d) { wqt_release_handle(h); return nil; }
+        if (!d) {
+            int e = errno;
+            wqt_set_detail([NSString stringWithFormat:@"已签但 opendir 失败 errno=%d", e]);
+            WQLLogLine(@"[hotd0g] listDirectory %@：签到了但 opendir 失败 errno=%d",
+                       c.lastPathComponent ?: c, e);
+            wqt_release_handle(h);
+            return nil;
+        }
     }
 
     NSMutableArray<NSString *> *names = [NSMutableArray array];

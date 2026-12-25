@@ -2785,7 +2785,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         if (hd) {
             [self log:@"    hotd0g 直开 DCIM 成功（%lu 项）", (unsigned long)hd.count];
         } else {
-            [self log:@"    hotd0g 未生效（%@）", [WQLHotdogToken lastDetail]];
+            [self log:@"    hotd0g 直开 DCIM 失败（%@），相册采集时会再签一次", [WQLHotdogToken lastDetail]];
         }
     }
 
@@ -2917,8 +2917,8 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     // 就能直接看出「本机原件」和「只存在云端的」各多少。
     NSDictionary *lib = [WQLPhotosHotdog librarySummary];
     if (lib.count) {
-        [self log:@"    【相册】照片库：ZASSET 共 %@ 条，云端状态分布 %@",
-              lib[@"total"] ?: @"?", lib[@"cloud"] ?: @"{}"];
+        [self log:@"    【相册】照片库：表 %@ 共 %@ 条 · 云端状态 %@",
+              lib[@"table"] ?: @"ASSET", lib[@"total"] ?: @"?", lib[@"cloudText"] ?: @"(无该列)"];
     } else {
         [self log:@"    【相册】照片库：Photos.sqlite 读不到，判断不了相册总数"];
     }

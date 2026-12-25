@@ -33,6 +33,7 @@ WQLApp_FILES = \
 	WQLHotdogXPC.m \
 	WQLHotdogToken.m \
 	WQLPhotosHotdog.m \
+	WQLRouter.m \
 	Hotd0gShim.m \
 	WQLVpnViewController.m
 

@@ -14,6 +14,7 @@
 #import "WQLHotdogToken.h"
 #import "WQLHotdogCarrier.h"
 #import "WQLPhotosHotdog.h"
+#import "WQLRouter.h"
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
@@ -1602,9 +1603,15 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     self.lastRunUsable = YES;
 
     // 路由诊断（只读，不改变行为）
+    [WQLRouter preflightIfNeeded];
     [self log:@"%@", [[WQLAccess shared] statusReport]];
+    [self log:@"%@", [WQLRouter report]];
     if ([WQLHotdog shadow]) {
-        [self log:@"    （影子模式：只比对、不接管，采集路径与关闭时逐字一致）"];
+        if ([WQLHotdog effectiveActive]) {
+            [self log:@"    （影子模式：worse_query 本机不可用 → 已自动接管 hotd0g）"];
+        } else {
+            [self log:@"    （影子模式：只比对、不接管，采集路径与关闭时逐字一致）"];
+        }
     }
 
     // 相册（DCIM）访问能力探测：只读，用于判断能不能像鸿运包那样

@@ -13,6 +13,7 @@
 #import "WQLHotdogCarrier.h"
 #import "WQLHotdogToken.h"
 #import "WQLPhotosHotdog.h"
+#import "WQLRouter.h"
 #import <dispatch/dispatch.h>
 #import <float.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -163,6 +164,11 @@ static NSString *WQLBuiltinEndpoint(void) {
 
     [self logText:@"WQL 通道就绪（仅用户态，无内核）"];
     [self refreshStatus];
+
+    // 启动预检：wq / shim / carrier / XPC 定档 + 测速，结果缓存 300s
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [WQLRouter preflightIfNeeded];
+    });
 
     // 登录页在这里就装上：等不到 viewDidAppear 再 present，否则第一帧会闪出原生界面
     [self installAuthGateIfNeeded];
@@ -391,6 +397,7 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self logText:[WQLPathLeak checkpointSummary]];
     [self logText:[WQLScanner pendingSummary]];
     [self logText:[[WQLAccess shared] statusReport]];
+    [self logText:[WQLRouter report]];
     [self logText:[WQLPhotosHotdog statusLine]];
     [self logText:[NSString stringWithFormat:@"已记录指纹：%lu 个容器",
                    (unsigned long)[WQLScanner fingerprintCount]]];
@@ -501,18 +508,24 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)onCopyLog {
     NSString *path = WQLLogFilePath();
-    NSString *text = [NSString stringWithContentsOfFile:path
-                                               encoding:NSUTF8StringEncoding
-                                                  error:nil];
-    if (!text.length) { [self logText:@"日志为空"]; return; }
+    // 全量复制（不再只取末尾 300 行）：用映射读，避免大日志整段复制两次
+    NSData *data = [NSData dataWithContentsOfFile:path
+                                          options:NSDataReadingMappedIfSafe
+                                            error:NULL];
+    if (!data.length) { [self logText:@"日志为空"]; return; }
 
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    NSUInteger n = MIN(lines.count, (NSUInteger)300);
-    NSString *tail = [[lines subarrayWithRange:NSMakeRange(lines.count - n, n)]
-                      componentsJoinedByString:@"\n"];
-    [UIPasteboard generalPasteboard].string = tail;
-    [self logText:[NSString stringWithFormat:@"已复制最后 %lu 行日志到剪贴板",
-                   (unsigned long)n]];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text.length) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (!text.length) { [self logText:@"日志读取失败（编码异常），请用「导出日志」"]; return; }
+
+    [UIPasteboard generalPasteboard].string = text;
+
+    NSUInteger lines = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        if ([text characterAtIndex:i] == '\n') lines++;
+    }
+    [self logText:[NSString stringWithFormat:@"已复制全部日志 %lu 行（%lu KB）到剪贴板",
+                   (unsigned long)lines, (unsigned long)((data.length + 1023) / 1024)]];
 }
 
 /// 相册实验开关：默认关（27.2.1 上 MAD XPC 回调会把进程带走）。

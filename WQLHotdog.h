@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)shadow;             // enabled && mode==1
 + (BOOL)active;             // enabled && mode==2
 
+/// 实际生效的接管判定：mode 2，或 mode 1 且 worse_query 本机不可用（<26 / 27.3b2+）。
+/// 另一条路本来就不存在时自动接管，不再要求人工切档。
++ (BOOL)effectiveActive;
+
 /// 当前能否签发（XPC 可达 且（有 carrier 或 iOS<18））
 + (BOOL)canSign;
 

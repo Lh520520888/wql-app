@@ -4,6 +4,7 @@
 #import "WQLHotdogXPC.h"
 #import "WQLHotdogCarrier.h"
 #import "WQLHotdogToken.h"
+#import "WQLRouter.h"
 
 static const NSInteger kModeOff = 0;
 static const NSInteger kModeShadow = 1;
@@ -41,6 +42,15 @@ static const NSInteger kModeActive = 2;
 
 + (BOOL)shadow { return [self enabled] && [self mode] == kModeShadow; }
 + (BOOL)active { return [self enabled] && [self mode] == kModeActive; }
+
++ (BOOL)effectiveActive
+{
+    if (![self enabled] || [self mode] == kModeOff) return NO;
+    if ([self mode] == kModeActive) return YES;
+    // 影子档也要能干活：worse_query 本机不可用（iOS<26 / 27.3b2+ 已修）时自动接管。
+    // 这种情况另一条路本来就不存在，自动切不算回归。
+    return ![WQLRouter wqUsable];
+}
 
 + (BOOL)canSign
 {

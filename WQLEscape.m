@@ -4,6 +4,7 @@
 #import "WQLHotdog.h"
 #import "WQLHotdogToken.h"
 #import "WQLHotdogCarrier.h"
+#import "WQLRouter.h"
 #import "WQLLog.h"
 #import <dlfcn.h>
 #import <stdlib.h>
@@ -262,6 +263,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         @"wqOSSupported": @([WQLBuildInfo worseQueryOSSupported]),
         @"hotdog": [WQLHotdog statusLine] ?: @"",
         @"carrier": [WQLHotdogCarrier stateName] ?: @"",
+        @"router": [WQLRouter report] ?: @"",
+        @"effectiveActive": @([WQLHotdog effectiveActive]),
     };
 }
 
@@ -302,11 +305,24 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
     }
     if (![self prepareWithError:error]) return WQLStatusSymbolsMissing;
 
+    // 统一决策矩阵：预检一次（wq / shim / carrier / XPC），再按测速结果决定谁先上
+    [WQLRouter preflightIfNeeded];
+
+    BOOL hdReady = [WQLHotdog effectiveActive] && [WQLHotdogToken supportsPath:path];
+    // 测速择优：wq 可用但 hotd0g 明显更快时先签，省掉一次 wq 往返
+    if (hdReady && [WQLRouter wqUsable] && [WQLRouter hotdogFirst]) {
+        int64_t hd = [WQLRouter acquireHotdogForPath:path detail:NULL];
+        if (hd > 0) {
+            [[WQLAccess shared] noteProvider:WQLProviderHD];
+            return hd;
+        }
+    }
+
     // 27.3 beta2+：worse_query 已被系统修复。影子档保持原行为（只给可识别的原因码），
     // 接管档才直接改走 hotd0g。
     if (![WQLBuildInfo worseQueryOSSupported]) {
-        if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
-            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+        if (hdReady) {
+            int64_t hd = [WQLRouter acquireHotdogForPath:path detail:NULL];
             if (hd > 0) {
                 [[WQLAccess shared] noteProvider:WQLProviderHD];
                 return hd;
@@ -322,9 +338,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         int e = errno;
         [self vlog:@"escape: lstat 失败 %@ errno=%d(%s)", path, e, strerror(e)];
         // hotd0g 正是为"打不开的路径"准备的：EPERM/EACCES 时不在这里判死
-        if ((e == EPERM || e == EACCES) &&
-            [WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
-            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+        if ((e == EPERM || e == EACCES) && hdReady) {
+            int64_t hd = [WQLRouter acquireHotdogForPath:path detail:NULL];
             if (hd > 0) {
                 [[WQLAccess shared] noteProvider:WQLProviderHD];
                 return hd;
@@ -420,8 +435,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
             continue;
         }
         // wq 被拒：接管档才允许 hotd0g 兜底（影子档原样返回）
-        if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
-            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+        if (hdReady) {
+            int64_t hd = [WQLRouter acquireHotdogForPath:path detail:NULL];
             if (hd > 0) {
                 [[WQLAccess shared] noteProvider:WQLProviderHD];
                 return hd;
@@ -434,8 +449,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
     }
 
     // 所有候选 group 都失败：接管档再试一次 hotd0g
-    if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
-        int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+    if (hdReady) {
+        int64_t hd = [WQLRouter acquireHotdogForPath:path detail:NULL];
         if (hd > 0) {
             [[WQLAccess shared] noteProvider:WQLProviderHD];
             return hd;
@@ -449,8 +464,12 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 }
 
 - (int64_t)runQueryForGroup:(NSString *)group flags:(uint64_t)flags {
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     void *q = gQueryCreate();
-    if (!q) return WQLStatusQueryCreateFailed;
+    if (!q) {
+        [WQLRouter noteChannel:WQLChannelWorseQuery ok:NO seconds:0];
+        return WQLStatusQueryCreateFailed;
+    }
 
     gQuerySetClass(q, kClassAppGrp);
 
@@ -475,6 +494,8 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
 
     gQueryFree(q);
     if (ident && gXPCRelease) gXPCRelease(ident);
+    [WQLRouter noteChannel:WQLChannelWorseQuery ok:(out > 0)
+                   seconds:CFAbsoluteTimeGetCurrent() - t0];
     return out;
 }
 

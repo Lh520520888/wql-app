@@ -7,6 +7,7 @@
 #import "WQLHotdogToken.h"
 #import "WQLHotdogCarrier.h"
 #import "WQLHotdogXPC.h"
+#import "WQLRouter.h"
 #import <errno.h>
 
 @interface WQLAccess ()
@@ -93,12 +94,16 @@
 
     BOOL hdSupported = [WQLHotdogToken supportsPath:dir];
     BOOL hdAllowed = hdSupported && [WQLHotdog enabled] && [WQLHotdog mode] != 0;
+    BOOL hdTakeover = hdAllowed && [WQLHotdog effectiveActive];
 
-    // 影子：只比对，不改变返回结果
-    if (hdAllowed && [WQLHotdog shadow]) {
+    // 影子（含"自动接管"未生效时）：只比对，不改变返回结果
+    if (hdAllowed && !hdTakeover) {
         WQLProvider lprov = WQLProviderNone;
         NSArray *legacy = [self legacyList:dir provider:&lprov];
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSArray *hd = [self namesFromPaths:[WQLHotdogToken listDirectory:dir]];
+        [WQLRouter noteChannel:WQLChannelHDPhotos ok:(hd != nil)
+                       seconds:CFAbsoluteTimeGetCurrent() - t0];
         if (!hd) {
             WQLLogLine(@"【影子】%@  hotdog=不可用（%@）", dir.lastPathComponent, [WQLHotdogToken lastDetail]);
         } else {
@@ -117,9 +122,12 @@
         return legacy;
     }
 
-    // 接管：hotd0g 直列优先，带"缺=0"门禁
-    if (hdAllowed && [WQLHotdog active]) {
+    // 接管（含"wq 不可用时的自动接管"）：hotd0g 直列优先，带"缺=0"门禁
+    if (hdTakeover) {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSArray *hd = [self namesFromPaths:[WQLHotdogToken listDirectory:dir]];
+        [WQLRouter noteChannel:WQLChannelHDPhotos ok:(hd != nil)
+                       seconds:CFAbsoluteTimeGetCurrent() - t0];
         if (hd) {
             WQLProvider lprov = WQLProviderNone;
             NSArray *legacy = [self legacyList:dir provider:&lprov];

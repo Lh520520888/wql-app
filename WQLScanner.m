@@ -2917,8 +2917,11 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     // 就能直接看出「本机原件」和「只存在云端的」各多少。
     NSDictionary *lib = [WQLPhotosHotdog librarySummary];
     if (lib.count) {
-        [self log:@"    【相册】照片库：表 %@ 共 %@ 条 · 云端状态 %@",
-              lib[@"table"] ?: @"ASSET", lib[@"total"] ?: @"?", lib[@"cloudText"] ?: @"(无该列)"];
+        [self log:@"    【相册】照片库：表 %@ 共 %@ 条 · 本机原件 %@ · 仅云端 %@ · 云状态 %@",
+              lib[@"table"] ?: @"ASSET", lib[@"total"] ?: @"?",
+              [lib[@"local"] integerValue] >= 0 ? lib[@"local"] : @"?",
+              [lib[@"cloudOnly"] integerValue] >= 0 ? lib[@"cloudOnly"] : @"?",
+              lib[@"cloudText"] ?: @"(无该列)"];
     } else {
         [self log:@"    【相册】照片库：Photos.sqlite 读不到，判断不了相册总数"];
     }

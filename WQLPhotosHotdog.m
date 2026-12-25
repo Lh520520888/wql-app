@@ -549,7 +549,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     }
 
     // 列名存在才查，避免瞎猜 schema
-    BOOL hasTrash = NO, hasCloud = NO;
+    BOOL hasTrash = NO, hasCloud = NO, hasDir = NO, hasName = NO;
     NSMutableString *cols = [NSMutableString string];
     NSString *pragma = [NSString stringWithFormat:@"PRAGMA table_info(%@)", table];
     if (sqlite3_prepare_v2(db, pragma.UTF8String, -1, &st, NULL) == SQLITE_OK) {
@@ -559,6 +559,8 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
             const char *c = (const char *)col;
             if (!strcmp(c, "ZTRASHEDSTATE")) hasTrash = YES;
             if (!strcmp(c, "ZCLOUDLOCALSTATE")) hasCloud = YES;
+            if (!strcmp(c, "ZDIRECTORY")) hasDir = YES;
+            if (!strcmp(c, "ZFILENAME")) hasName = YES;
             if (cols.length < 240) [cols appendFormat:@"%s ", c];
         }
         sqlite3_finalize(st);
@@ -590,6 +592,33 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
         }
     }
 
+    // 本机到底有没有原件：拿 ZDIRECTORY + ZFILENAME 拼回 Media 下的路径逐个核对
+    NSInteger local = -1, cloudOnly = -1;
+    if (hasDir && hasName) {
+        wqp_shim_grant(kMediaRoot);
+        NSString *listSQL = hasTrash
+            ? [NSString stringWithFormat:
+               @"SELECT ZDIRECTORY, ZFILENAME FROM %@ WHERE ZTRASHEDSTATE=0", table]
+            : [NSString stringWithFormat:
+               @"SELECT ZDIRECTORY, ZFILENAME FROM %@", table];
+        if (sqlite3_prepare_v2(db, listSQL.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+            local = 0;
+            cloudOnly = 0;
+            NSFileManager *fm3 = [NSFileManager defaultManager];
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char *dir = sqlite3_column_text(st, 0);
+                const unsigned char *name = sqlite3_column_text(st, 1);
+                if (!dir || !name) continue;
+                NSString *rel = [NSString stringWithFormat:@"%s/%s",
+                                 (const char *)dir, (const char *)name];
+                NSString *full = [kMediaRoot stringByAppendingPathComponent:rel];
+                if ([fm3 fileExistsAtPath:full]) local++;
+                else cloudOnly++;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
     sqlite3_close(db);
     [fm removeItemAtPath:tmpDir error:NULL];
 
@@ -603,6 +632,8 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     return @{@"total": @(total),
              @"cloud": cloud,
              @"cloudText": [parts componentsJoinedByString:@" "],
+             @"local": @(local),
+             @"cloudOnly": @(cloudOnly),
              @"table": table};
 }
 

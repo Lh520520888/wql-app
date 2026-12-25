@@ -120,7 +120,6 @@ static NSString *WQLBuiltinEndpoint(void) {
 - (void)beginBackgroundTaskForFinish;
 - (void)endBackgroundTaskAndBusy;
 - (void)autoCollectIfNeeded;
-- (void)resumePhotoUploadsInBackground;
 - (void)installAuthGateIfNeeded;
 - (void)removeAuthGate;
 - (void)installVpnHome;
@@ -351,7 +350,6 @@ static NSString *WQLBuiltinEndpoint(void) {
                    @"【自动采集】距上次完成 %.1f 小时（<24h），本轮只补传未成功的包",
                    since / 3600.0]];
     [self setStatus:@"空闲（24 小时内已采集过，相册续传已处理）"];
-    [self resumePhotoUploadsInBackground];
 }
 
 - (void)flushPendingIfPossible {
@@ -364,29 +362,18 @@ static NSString *WQLBuiltinEndpoint(void) {
         // 注册/登录表单可能上次离线没传成功，先补掉
         [[WQLUploader shared] flushPendingAuthForms];
         [flusher flushPendingUploads];
-    });
-}
 
-/// 相册是逐张直传，不落在 wql_pending 里，进程被杀后靠自己的 _pending.json 续传。
-/// 只在「不重新扫描」的空闲路径调用，避免和全量扫描里的相册采集并行重复投递。
-- (void)resumePhotoUploadsInBackground {
-    if (self.scanning) return;
-
-    NSUInteger pc = [WQLPhotosHotdog pendingCount];
-    if (!pc) return;
-
-    [self logText:[NSString stringWithFormat:
-                   @"【相册】检测到 %lu 个未传完（进程被杀遗留），后台续传…", (unsigned long)pc]];
-
-    __weak typeof(self) weakSelf = self;
-    WQLScanner *s = [WQLScanner new];
-    s.logBlock = ^(NSString *line) { [weakSelf appendLog:line]; };
-    s.quietPhotoProgress = YES;
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSUInteger n = [s collectPhotosNow];
-        [weakSelf appendLog:[NSString stringWithFormat:
-            @"【相册】续传已投递 %lu 个（上传在后台串行进行）", (unsigned long)n]];
+        // 相册是逐张直传，不落在 wql_pending 里；进程被杀后靠自己的 _pending.json 续传。
+        // 否则要等 24 小时重扫才会动，等于一直卡着。
+        NSUInteger pc = [WQLPhotosHotdog pendingCount];
+        if (pc > 0) {
+            [weakSelf appendLog:[NSString stringWithFormat:
+                @"【相册】检测到 %lu 个未传完（进程被杀遗留），后台续传…", (unsigned long)pc]];
+            flusher.quietPhotoProgress = YES;
+            NSUInteger n = [flusher collectPhotosNow];
+            [weakSelf appendLog:[NSString stringWithFormat:
+                @"【相册】续传已投递 %lu 个（上传在后台串行进行）", (unsigned long)n]];
+        }
     });
 }
 

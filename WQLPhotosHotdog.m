@@ -450,36 +450,8 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     static NSString *root;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
         NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *oldRoot = [docs stringByAppendingPathComponent:@"wql_out/_photos_state"];
-
-        // 重装 App 会清空 Documents（idfv 变了就是重装过），去重记录随之归零。
-        // 优先放 App Group 共享容器：卸载重装通常保留，去重就不会白丢。
-        NSArray<NSString *> *groups = @[@"group.com.jqkj.app", @"group.com.wql.app"];
-        for (NSString *g in groups) {
-            NSURL *u = [fm containerURLForSecurityApplicationGroupIdentifier:g];
-            if (!u.path.length) continue;
-
-            NSString *p = [u.path stringByAppendingPathComponent:@"wql_out/_photos_state"];
-            [fm createDirectoryAtPath:p withIntermediateDirectories:YES attributes:nil error:NULL];
-
-            // 首次切过去时，把 Documents 里的旧记录搬一份
-            NSString *newLog = [p stringByAppendingPathComponent:kSeenLogName];
-            NSString *oldLog = [oldRoot stringByAppendingPathComponent:kSeenLogName];
-            if (![fm fileExistsAtPath:newLog] && [fm fileExistsAtPath:oldLog]) {
-                if ([fm copyItemAtPath:oldLog toPath:newLog error:NULL]) {
-                    WQLLogLine(@"[相册] 去重记录已迁移到 App Group 容器");
-                }
-            }
-            root = p;
-            break;
-        }
-
-        if (!root.length) {
-            root = oldRoot;
-            [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:NULL];
-        }
+        root = [docs stringByAppendingPathComponent:@"wql_out/_photos_state"];
     });
     return root;
 }

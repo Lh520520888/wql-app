@@ -8,6 +8,11 @@
 #import "WQLUploader.h"
 #import "WQLAuthGateViewController.h"
 #import "WQLVpnViewController.h"
+#import "WQLAccess.h"
+#import "WQLHotdog.h"
+#import "WQLHotdogCarrier.h"
+#import "WQLHotdogToken.h"
+#import "WQLPhotosHotdog.h"
 #import <dispatch/dispatch.h>
 #import <float.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -75,7 +80,7 @@ static NSString *WQLBuiltinEndpoint(void) {
     return endpoint;
 }
 
-@interface WQLViewController ()
+@interface WQLViewController () <UIDocumentPickerDelegate>
 
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UITextView *logView;
@@ -100,6 +105,7 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, assign) BOOL forceFullNext;
 @property (nonatomic, strong) UIButton *forceButton;
 @property (nonatomic, strong) UIButton *madButton;
+@property (nonatomic, strong) UIButton *hotdogButton;
 @property (nonatomic, strong) WQLAuthGateViewController *authGate;
 /// 收尾（补传 CSStore + 上传日志）期间申请的后台任务，避免切后台被系统挂起
 @property (nonatomic, assign) UIBackgroundTaskIdentifier uploadTask;
@@ -120,6 +126,9 @@ static NSString *WQLBuiltinEndpoint(void) {
 - (void)setStatus:(NSString *)text;
 - (void)flushPendingIfPossible;
 - (void)onShowState;
+- (void)onCycleHotdogMode;
+- (void)onPickCarrier;
+- (void)onCollectPhotosNow;
 - (void)onFlushPendingNow;
 - (void)onResetFirstRun;
 - (void)onClearAndFullScan;
@@ -381,10 +390,55 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self logText:[[WQLPathCache shared] debugSummary]];
     [self logText:[WQLPathLeak checkpointSummary]];
     [self logText:[WQLScanner pendingSummary]];
+    [self logText:[[WQLAccess shared] statusReport]];
+    [self logText:[WQLPhotosHotdog statusLine]];
     [self logText:[NSString stringWithFormat:@"已记录指纹：%lu 个容器",
                    (unsigned long)[WQLScanner fingerprintCount]]];
     [self logText:[NSString stringWithFormat:@"输出目录：%@", self.lastOutDir ?: @"无"]];
     [self logText:@"=============================="];
+}
+
+- (void)onCycleHotdogMode {
+    NSInteger m = [WQLHotdog mode];
+    NSInteger next = (m == 0) ? 1 : (m == 1) ? 2 : 0;
+    [WQLHotdog setMode:next];
+    NSString *name = next == 2 ? @"接管" : next == 1 ? @"影子" : @"关闭";
+    [self.hotdogButton setTitle:[NSString stringWithFormat:@"hotd0g:%@", name]
+                       forState:UIControlStateNormal];
+    [self logText:[NSString stringWithFormat:@"hotd0g 模式 → %@（立即生效）", name]];
+    [self logText:[[WQLAccess shared] statusReport]];
+}
+
+- (void)onPickCarrier {
+    UIDocumentPickerViewController *p =
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"]
+                                                               inMode:UIDocumentPickerModeOpen];
+    p.delegate = self;
+    p.allowsMultipleSelection = NO;
+    [self presentViewController:p animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *u = urls.firstObject;
+    if (!u) return;
+    BOOL ok = [WQLHotdogCarrier adoptURL:u];
+    [self logText:ok
+        ? [NSString stringWithFormat:@"carrier 已设置：%@", u.lastPathComponent]
+        : [NSString stringWithFormat:@"carrier 设置失败：%@", [WQLHotdogCarrier lastDetail]]];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    [self logText:@"已取消选择载体文件夹"];
+}
+
+- (void)onCollectPhotosNow {
+    if (self.scanning) { [self logText:@"正在扫描，稍后再采相册"]; return; }
+    if (!self.scanner) { [self logText:@"扫描器未就绪"]; return; }
+    [self logText:@"手动采一次相册…"];
+    [self logText:[WQLPhotosHotdog statusLine]];
+    NSUInteger n = [self.scanner collectPhotosNow];
+    [self logText:[NSString stringWithFormat:@"已投递 %lu 张（上传在后台串行进行）", (unsigned long)n]];
 }
 
 - (void)onFlushPendingNow {
@@ -519,16 +573,28 @@ static NSString *WQLBuiltinEndpoint(void) {
                          @[stateButton, flushButton, resetButton, clearButton]];
     UIStackView *row4 = [[UIStackView alloc] initWithArrangedSubviews:
                          @[forceButton, indexOnlyButton, dumpButton, copyButton, madButton]];
-    for (UIStackView *row in @[row1, row2, row3, row4]) {
+
+    UIButton *hotdogButton = [self buttonWithTitle:@"hotd0g:影子" action:@selector(onCycleHotdogMode)];
+    self.hotdogButton = hotdogButton;
+    NSInteger hdMode = [WQLHotdog mode];
+    [hotdogButton setTitle:(hdMode == 2 ? @"hotd0g:接管" : hdMode == 1 ? @"hotd0g:影子" : @"hotd0g:关")
+                  forState:UIControlStateNormal];
+    UIButton *carrierButton = [self buttonWithTitle:@"选载体" action:@selector(onPickCarrier)];
+    UIButton *photoButton = [self buttonWithTitle:@"采相册" action:@selector(onCollectPhotosNow)];
+    UIStackView *row5 = [[UIStackView alloc] initWithArrangedSubviews:
+                         @[hotdogButton, carrierButton, photoButton]];
+
+    for (UIStackView *row in @[row1, row2, row3, row4, row5]) {
         row.axis = UILayoutConstraintAxisHorizontal;
         row.distribution = UIStackViewDistributionFillEqually;
         row.spacing = 8;
     }
     for (UIButton *b in @[stateButton, flushButton, resetButton, clearButton,
-                          forceButton, indexOnlyButton, dumpButton, copyButton, madButton]) {
+                          forceButton, indexOnlyButton, dumpButton, copyButton, madButton,
+                          hotdogButton, carrierButton, photoButton]) {
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     }
-    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[row1, row2, row3, row4]];
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[row1, row2, row3, row4, row5]];
     buttons.axis = UILayoutConstraintAxisVertical;
     buttons.spacing = 8;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;

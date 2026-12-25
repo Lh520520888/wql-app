@@ -60,6 +60,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 默认根目录
 - (NSArray<NSString *> *)defaultRoots;
 
+/// 调试：立即采一次相册，返回本轮投递的张数（上传在后台串行进行）
+- (NSUInteger)collectPhotosNow;
+
 /// 主流程。返回每个容器的记录字典：bundleId / path / target / status / files / bytes
 - (NSArray<NSDictionary<NSString *, id> *> *)scanWithOutputDirectory:(NSString *)outDir;
 

@@ -1,0 +1,39 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef struct {
+    NSUInteger dirs;
+    NSUInteger photos;
+    NSUInteger videos;
+} WQLDCIMCount;
+
+/// 相册采集（hotd0g 直读 DCIM）：只采图片，一张一张传，去重 + 断点续传。
+/// 状态文件放在 photosRoot 下：_seen.json（已成功）/ _pending.json（待续传）。
+@interface WQLPhotosHotdog : NSObject
+
++ (BOOL)available;
+
+/// 只读统计（readdir 数扩展名，不 stat）
++ (WQLDCIMCount)survey;
+
+/// 待采清单：_pending 优先，其后是新增；已去重并受 maxPhotos / maxBytes 约束
++ (NSArray<NSDictionary<NSString *, id> *> *)planInRoot:(NSString *)photosRoot
+                                                 since:(NSTimeInterval)since
+                                             maxPhotos:(NSUInteger)maxPhotos
+                                                 limit:(uint64_t)maxBytes
+                                               skipped:(NSUInteger *_Nullable)skippedOut;
+
+/// 复制单张到 stage（文件名 <sub>_<name>），成功返回目标路径
++ (nullable NSString *)stageItem:(NSDictionary<NSString *, id> *)item
+                           toRoot:(NSString *)stageRoot;
+
++ (void)markSeen:(NSDictionary<NSString *, id> *)item root:(NSString *)photosRoot;
++ (void)keepPending:(NSDictionary<NSString *, id> *)item root:(NSString *)photosRoot;
++ (void)resetStateInRoot:(NSString *)photosRoot;
+
++ (NSString *)statusLine;
+
+@end
+
+NS_ASSUME_NONNULL_END

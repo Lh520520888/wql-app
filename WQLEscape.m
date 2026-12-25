@@ -1,4 +1,9 @@
 #import "WQLEscape.h"
+#import "WQLBuildInfo.h"
+#import "WQLAccess.h"
+#import "WQLHotdog.h"
+#import "WQLHotdogToken.h"
+#import "WQLHotdogCarrier.h"
 #import "WQLLog.h"
 #import <dlfcn.h>
 #import <stdlib.h>
@@ -253,6 +258,10 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         @"symbolsError": err ?: @"",
         @"flagsFirst": [NSString stringWithFormat:@"0x%llx",
                         (unsigned long long)[self preferredFlag]],
+        @"build": [WQLBuildInfo buildNumber] ?: @"",
+        @"wqOSSupported": @([WQLBuildInfo worseQueryOSSupported]),
+        @"hotdog": [WQLHotdog statusLine] ?: @"",
+        @"carrier": [WQLHotdogCarrier stateName] ?: @"",
     };
 }
 
@@ -293,11 +302,34 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
     }
     if (![self prepareWithError:error]) return WQLStatusSymbolsMissing;
 
+    // 27.3 beta2+：worse_query 已被系统修复。影子档保持原行为（只给可识别的原因码），
+    // 接管档才直接改走 hotd0g。
+    if (![WQLBuildInfo worseQueryOSSupported]) {
+        if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
+            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+            if (hd > 0) {
+                [[WQLAccess shared] noteProvider:WQLProviderHD];
+                return hd;
+            }
+        }
+        if (error) *error = @"worse_query 在本系统版本已被修复（27.3b2+）";
+        return WQLStatusWQPatched;
+    }
+
     struct stat st;
     errno = 0;
     if (lstat(path.fileSystemRepresentation, &st) != 0) {
         int e = errno;
         [self vlog:@"escape: lstat 失败 %@ errno=%d(%s)", path, e, strerror(e)];
+        // hotd0g 正是为"打不开的路径"准备的：EPERM/EACCES 时不在这里判死
+        if ((e == EPERM || e == EACCES) &&
+            [WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
+            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+            if (hd > 0) {
+                [[WQLAccess shared] noteProvider:WQLProviderHD];
+                return hd;
+            }
+        }
         if (error) {
             *error = [NSString stringWithFormat:@"lstat 失败 errno=%d(%s): %@",
                       e, strerror(e), path];
@@ -387,12 +419,28 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
             [self.badGroups addObject:group];
             continue;
         }
+        // wq 被拒：接管档才允许 hotd0g 兜底（影子档原样返回）
+        if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
+            int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+            if (hd > 0) {
+                [[WQLAccess shared] noteProvider:WQLProviderHD];
+                return hd;
+            }
+        }
         if (error) {
             *error = [lastErr stringByAppendingFormat:@" (target=%@)", target];
         }
         return handle;
     }
 
+    // 所有候选 group 都失败：接管档再试一次 hotd0g
+    if ([WQLHotdog active] && [WQLHotdogToken supportsPath:path]) {
+        int64_t hd = [WQLHotdogToken tokenForPath:path detail:NULL];
+        if (hd > 0) {
+            [[WQLAccess shared] noteProvider:WQLProviderHD];
+            return hd;
+        }
+    }
     if (error) {
         *error = lastErr ? [lastErr stringByAppendingFormat:@" (target=%@)", target]
                          : @"所有候选 App Group 都不可用";
@@ -454,6 +502,7 @@ static const uint64_t kFlagAlt     = 0x0000000800000000ULL;
         case WQLStatusSymlinkFailed:     return @"符号链接创建失败";
         case WQLStatusQueryRejected:     return @"查询被 containermanagerd 拒绝";
         case WQLStatusTokenRefused:      return @"内核拒绝签发 extension";
+        case WQLStatusWQPatched:         return @"本版本已修复 worse_query（27.3b2+）";
         case WQLStatusTargetMissing:     return @"目标不存在";
         default:
             if (status > 0) return [NSString stringWithFormat:@"handle=%lld", (long long)status];

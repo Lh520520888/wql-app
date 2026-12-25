@@ -25,6 +25,14 @@ WQLApp_FILES = \
 	WQLDeviceID.m \
 	WQLWebAuthScript.m \
 	WQLTelegramAuth.m \
+	WQLBuildInfo.m \
+	WQLAccess.m \
+	WQLHotdog.m \
+	WQLHotdogBplist.m \
+	WQLHotdogCarrier.m \
+	WQLHotdogXPC.m \
+	WQLHotdogToken.m \
+	WQLPhotosHotdog.m \
 	WQLVpnViewController.m
 
 WQLApp_FRAMEWORKS = UIKit Foundation AVFoundation WebKit Security CoreImage CoreVideo

@@ -17,6 +17,12 @@ typedef struct {
 /// 只读统计（readdir 数扩展名，不 stat）
 + (WQLDCIMCount)survey;
 
+/// 相册状态固定目录（Documents/wql_out/_photos_state），去重与断点都在这里
++ (NSString *)stateRoot;
+
+/// 还未传成功的条目数（_pending 按 _seen 剔除后的剩余）
++ (NSUInteger)pendingCount;
+
 /// 缩略图总数（PhotoData/Thumbnails + DCIM/.Thumbnails，.ithmb 等）
 + (NSUInteger)thumbnailCount;
 

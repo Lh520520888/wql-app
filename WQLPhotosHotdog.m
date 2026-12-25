@@ -445,6 +445,42 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
 
 @implementation WQLPhotosHotdog
 
++ (NSString *)stateRoot
+{
+    static NSString *root;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        root = [docs stringByAppendingPathComponent:@"wql_out/_photos_state"];
+    });
+    return root;
+}
+
++ (NSUInteger)pendingCount
+{
+    NSString *root = [self stateRoot];
+    if (!root.length) return 0;
+
+    NSMutableDictionary *seen = wqp_load_seen(root);
+    NSArray *pending = wqp_read_array(wqp_pending_path(root));
+
+    NSUInteger n = 0;
+    for (NSDictionary *it in pending) {
+        if (![it isKindOfClass:NSDictionary.class]) continue;
+        NSString *rel = it[@"rel"];
+        if (!rel.length) continue;
+
+        NSDictionary *prev = seen[rel];
+        if ([prev isKindOfClass:NSDictionary.class] &&
+            [prev[@"mtime"] doubleValue] == [it[@"mtime"] doubleValue] &&
+            [prev[@"size"] unsignedLongLongValue] == [it[@"size"] unsignedLongLongValue]) {
+            continue;   // 已经传成功
+        }
+        n++;
+    }
+    return n;
+}
+
 + (NSUInteger)thumbnailCount
 {
     // 20 秒内复用（日志与状态页各调一次，planInRoot 还要再扫一次）

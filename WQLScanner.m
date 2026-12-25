@@ -2928,8 +2928,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
     // 去重/断点状态必须放**固定目录**：outDir 每轮都是新的时间戳子目录，
     // 放进去会让 _seen.json 每轮丢失 → 下一轮把已传的全部重传一遍。
-    NSString *photosRoot = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
-                            stringByAppendingPathComponent:@"wql_out/_photos_state"];
+    NSString *photosRoot = [WQLPhotosHotdog stateRoot];
     [[NSFileManager defaultManager] createDirectoryAtPath:photosRoot
                              withIntermediateDirectories:YES attributes:nil error:NULL];
 
@@ -3010,8 +3009,11 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         [allFiles addObject:abs];
 
         BOOL isThumb = [rel hasPrefix:@"Thumbs/"];
-        [self log:@"    【相册】%lu/%lu  %@  %@",
-              (unsigned long)sent, (unsigned long)todo.count, rel, [self humanBytes:sz]];
+        if (!self.quietPhotoProgress || sent == 1 || (sent % 50) == 0 ||
+            sent == todo.count) {
+            [self log:@"    【相册】%lu/%lu  %@  %@",
+                  (unsigned long)sent, (unsigned long)todo.count, rel, [self humanBytes:sz]];
+        }
 
         [self enqueueDirectUploadOfPath:abs
                                     rel:rel

@@ -225,10 +225,11 @@ static int64_t wqt_token_for(NSString *path, int depth)
     NSString *blob = nil;
     BOOL hasCarrier = [WQLHotdogCarrier ensureWithBM:&carrier blob:&blob];
     int64_t h = WQLHDStatusNoToken;
+    int64_t photosCode = 0, fidCode = 0, plainCode = 0;
 
     if (hasCarrier) {
-        h = wqt_try_photos(c, carrier, blob);
-        if (h <= 0) h = wqt_try_fid(c, carrier, blob, depth);
+        photosCode = h = wqt_try_photos(c, carrier, blob);
+        if (h <= 0) fidCode = h = wqt_try_fid(c, carrier, blob, depth);
         // Library 子路径被拒时，用 Library 根的授权代开
         if (h <= 0 && wqt_under(c, kLibraryRoot) && ![c isEqualToString:kLibraryRoot]) {
             int64_t lh = wqt_try_photos(kLibraryRoot, carrier, blob);
@@ -237,18 +238,19 @@ static int64_t wqt_token_for(NSString *path, int depth)
             else if (lh > 0) wqt_release_handle(lh);
         }
     }
-    // 无 carrier 或伪造全败：iOS 15–17 还能走 plain bookmark
-    if (h <= 0) h = wqt_try_plain(c);
+    // 无 carrier 或伪造全败：plain bookmark（iOS 15–17 有效；18+ 容器路径会被拒）
+    if (h <= 0) plainCode = h = wqt_try_plain(c);
 
     if (h > 0) {
         wqt_set_detail([NSString stringWithFormat:@"active（%@）", c.lastPathComponent ?: c]);
         return h;
     }
 
-    NSString *reason = hasCarrier
-        ? @"伪造路线被拒（photos/fid/plain 全失败）"
-        : @"no carrier";
-    wqt_set_detail([NSString stringWithFormat:@"%@：%@", reason, c.lastPathComponent ?: c]);
+    wqt_set_detail([NSString stringWithFormat:
+                    @"%@：%@（photos=%lld fid=%lld plain=%lld）",
+                    hasCarrier ? @"伪造路线被拒" : @"no carrier",
+                    c.lastPathComponent ?: c,
+                    (long long)photosCode, (long long)fidCode, (long long)plainCode]);
     wqt_note_failure(c);
     return (h < 0 && h >= -105) ? h : WQLHDStatusNoToken;
 }

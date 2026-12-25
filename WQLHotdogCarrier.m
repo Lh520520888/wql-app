@@ -1,6 +1,9 @@
 #import "WQLHotdogCarrier.h"
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
 #import "WQLHotdogBplist.h"
+#import "WQLHotdogXPC.h"
+#import "WQLLog.h"
 #import <sys/stat.h>
 
 static NSString *const kWQLCarrierPref = @"WQLHotdogCarrier.v1";
@@ -21,16 +24,100 @@ static NSRecursiveLock *wqc_lock(void)
     return l;
 }
 
+static NSData *wqc_bookmark_for_path(NSString *path);
+
 /// "fp:/<blob>/<provider>/<domain>/<item>" → <blob>
+/// 注意：blob 是 base64，本身可能含 "/"，所以按 "/com." 切，不能取第一个 "/"。
 static NSString *wqc_blob_from_fp(NSString *fp)
 {
     if (![fp hasPrefix:@"fp:/"]) return nil;
-    NSString *rest = [fp substringFromIndex:4];
-    NSRange slash = [rest rangeOfString:@"/"];
-    if (slash.location == NSNotFound) return nil;
-    NSString *blob = [rest substringToIndex:slash.location];
-    return blob.length ? blob : nil;
+    NSRange provider = [fp rangeOfString:@"/com." options:0 range:NSMakeRange(4, fp.length - 4)];
+    if (provider.location != NSNotFound && provider.location > 4) {
+        NSString *blob = [fp substringWithRange:NSMakeRange(4, provider.location - 4)];
+        if (blob.length) return blob;
+    }
+    NSArray<NSString *> *parts = [fp componentsSeparatedByString:@"/"];
+    return (parts.count >= 4 && [parts[1] length]) ? parts[1] : nil;
 }
+
+typedef int64_t (*wqc_consume_t)(const char *);
+typedef int     (*wqc_release_t)(int64_t);
+
+static int64_t wqc_consume_scope(NSData *scope)
+{
+    static wqc_consume_t consume;
+    static wqc_release_t release;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libsandbox.dylib", RTLD_LAZY) ?: dlopen(NULL, RTLD_LAZY);
+        if (h) {
+            consume = (wqc_consume_t)dlsym(h, "sandbox_extension_consume");
+            release = (wqc_release_t)dlsym(h, "sandbox_extension_release");
+        }
+        (void)release;
+    });
+    if (!consume || !scope.length) return -1;
+    return consume(scope.bytes);
+}
+
+static void wqc_release_scope(int64_t handle)
+{
+    if (handle <= 0) return;
+    static wqc_release_t release;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libsandbox.dylib", RTLD_LAZY) ?: dlopen(NULL, RTLD_LAZY);
+        if (h) release = (wqc_release_t)dlsym(h, "sandbox_extension_release");
+    });
+    if (release) release(handle);
+}
+
+/// 试一个路径：建书签 → 找 0x2070 → 拆 blob。每步都写日志。
+static BOOL wqc_try_path(NSString *path, NSString *label, NSData **outBM, NSString **outBlob)
+{
+    NSData *bm = wqc_bookmark_for_path(path);
+    if (!bm.length) {
+        WQLLogLine(@"hotdog: carrier %@：建书签失败", label);
+        return NO;
+    }
+    NSData *rec = [WQLHotdogBplist recordForKey:kWQLKeyFileProviderID inBookmark:bm];
+    if (!rec.length) {
+        WQLLogLine(@"hotdog: carrier %@：书签里没有 0x2070（长度 %lu，可能不是 FileProvider 域）",
+                   label, (unsigned long)bm.length);
+        return NO;
+    }
+    NSString *fp = [[NSString alloc] initWithData:rec encoding:NSUTF8StringEncoding];
+    NSString *blob = wqc_blob_from_fp(fp);
+    if (!blob.length) {
+        WQLLogLine(@"hotdog: carrier %@：0x2070 不是 fp:/ 标识（前 12 字节 %@）",
+                   label, [fp substringToIndex:MIN((NSUInteger)12, fp.length)]);
+        return NO;
+    }
+    if (outBM) *outBM = bm;
+    if (outBlob) *outBlob = blob;
+    WQLLogLine(@"hotdog: carrier 来自 %@", label);
+    return YES;
+}
+
+/// 目录本身 + 前 16 个子项（可递归一层）
+static BOOL wqc_scan_dir(NSString *dir, NSUInteger depth, NSData **outBM, NSString **outBlob)
+{
+    if (wqc_try_path(dir, dir.lastPathComponent, outBM, outBlob)) return YES;
+    if (!depth) return NO;
+    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
+    if (!entries) { WQLLogLine(@"hotdog: carrier 扫描 %@：不可读", dir.lastPathComponent); return NO; }
+    NSUInteger checked = 0;
+    for (NSString *e in [entries sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([e hasPrefix:@"."]) continue;
+        NSString *child = [dir stringByAppendingPathComponent:e];
+        if (wqc_try_path(child, child.lastPathComponent, outBM, outBlob)) return YES;
+        if (depth > 1 && wqc_scan_dir(child, depth - 1, outBM, outBlob)) return YES;
+        if (++checked >= 16) break;
+    }
+    return NO;
+}
+
+#pragma mark - 搜索
 
 static BOOL wqc_carrier_from_bookmark(NSData *bm, NSData **outBM, NSString **outBlob)
 {
@@ -170,67 +257,69 @@ static NSData *wqc_bookmark_for_path(NSString *path)
 
 + (BOOL)searchWithBM:(NSData **)outBM blob:(NSString **)outBlob
 {
-    NSArray<NSString *> *candidates = @[];
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-    // 1) 自己的 Documents（UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace）
+    // 1) 自己的 Documents：本目录 + 前 16 个子项（深度 2）
     NSString *ownDocs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    WQLLogLine(@"hotdog: carrier 搜索开始（ownDocs=%@）", ownDocs ?: @"nil");
     if (ownDocs.length) {
-        NSData *bm = nil;
-        NSString *blob = nil;
-        if (wqc_carrier_from_bookmark(wqc_bookmark_for_path(ownDocs), &bm, &blob)) {
-            if (outBM) *outBM = bm;
-            if (outBlob) *outBlob = blob;
+        if (wqc_try_path(ownDocs, @"自己Documents", outBM, outBlob)) {
             [wqc_lock() lock]; gDetail = @"自己的 Documents"; [wqc_lock() unlock];
             return YES;
         }
-        candidates = [candidates arrayByAddingObject:ownDocs];
-    }
-
-    // 2) Mobile Documents（iCloud Drive）
-    NSString *docs = @"/private/var/mobile/Library/Mobile Documents";
-    candidates = [candidates arrayByAddingObject:docs];
-    candidates = [candidates arrayByAddingObject:[docs stringByAppendingPathComponent:@"com~apple~CloudDocs"]];
-
-    NSArray *kids = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:docs error:NULL];
-    NSUInteger n = 0;
-    for (NSString *k in [kids sortedArrayUsingSelector:@selector(compare:)]) {
-        if ([k hasPrefix:@"."] || [k isEqualToString:@"com~apple~CloudDocs"]) continue;
-        candidates = [candidates arrayByAddingObject:[docs stringByAppendingPathComponent:k]];
-        if (++n >= 16) break;
-    }
-
-    // 3) 逐个试
-    for (NSString *path in candidates) {
-        NSData *bm = nil;
-        NSString *blob = nil;
-        if (wqc_carrier_from_bookmark(wqc_bookmark_for_path(path), &bm, &blob)) {
-            if (outBM) *outBM = bm;
-            if (outBlob) *outBlob = blob;
-            [wqc_lock() lock]; gDetail = [NSString stringWithFormat:@"%@", path.lastPathComponent]; [wqc_lock() unlock];
+        if (wqc_scan_dir(ownDocs, 2, outBM, outBlob)) {
+            [wqc_lock() lock]; gDetail = @"自己的 Documents 子目录"; [wqc_lock() unlock];
             return YES;
         }
     }
 
-    // 4) AppGroup 内的 "File Provider Storage"（26.x 有 wq 时可能有效）
+    // 2) Mobile Documents：先直接试，再 bootstrap 后扫子目录
+    NSString *docs = @"/private/var/mobile/Library/Mobile Documents";
+    if (wqc_try_path(docs, @"Mobile Documents", outBM, outBlob)) {
+        [wqc_lock() lock]; gDetail = @"Mobile Documents"; [wqc_lock() unlock];
+        return YES;
+    }
+    NSData *dbm = wqc_bookmark_for_path(docs);
+    if (dbm.length) {
+        NSData *scope = nil;
+        NSString *resolved = nil, *err = nil;
+        if ([WQLHotdogXPC resolveBookmark:dbm path:&resolved scope:&scope timeout:4.0 error:&err]) {
+            int64_t h = wqc_consume_scope(scope);
+            WQLLogLine(@"hotdog: Mobile Documents bootstrap %@", h > 0 ? @"ok" : @"失败");
+            NSArray *kids = [fm contentsOfDirectoryAtPath:docs error:NULL];
+            WQLLogLine(@"hotdog: Mobile Documents 子项 %lu 个", (unsigned long)kids.count);
+            if (wqc_scan_dir(docs, 2, outBM, outBlob)) {
+                wqc_release_scope(h);
+                [wqc_lock() lock]; gDetail = @"Mobile Documents 子目录"; [wqc_lock() unlock];
+                return YES;
+            }
+            wqc_release_scope(h);
+        } else {
+            WQLLogLine(@"hotdog: Mobile Documents bootstrap 失败（%@）", err ?: @"无 token");
+        }
+    } else {
+        WQLLogLine(@"hotdog: Mobile Documents 建书签失败");
+    }
+
+    // 3) AppGroup 内 "File Provider Storage"（尽力而为）
     NSString *root = @"/private/var/mobile/Containers/Shared/AppGroup";
-    for (NSString *child in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:NULL]) {
+    NSArray *groups = [fm contentsOfDirectoryAtPath:root error:NULL];
+    WQLLogLine(@"hotdog: File Provider Storage 扫描：AppGroup 可见 %lu 个", (unsigned long)groups.count);
+    for (NSString *child in groups) {
         NSString *storage = [[root stringByAppendingPathComponent:child]
                              stringByAppendingPathComponent:@"File Provider Storage"];
         struct stat st;
         if (lstat(storage.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-        NSData *bm = nil;
-        NSString *blob = nil;
-        if (wqc_carrier_from_bookmark(wqc_bookmark_for_path(storage), &bm, &blob)) {
-            if (outBM) *outBM = bm;
-            if (outBlob) *outBlob = blob;
+        if (wqc_try_path(storage, storage.lastPathComponent, outBM, outBlob)) {
             [wqc_lock() lock]; gDetail = @"File Provider Storage"; [wqc_lock() unlock];
             return YES;
         }
     }
 
     [wqc_lock() lock];
-    gDetail = @"没有可用的 FileProvider 书签（可在调试页选一个「我的iPhone」文件夹）";
+    gDetail = @"没有可用的 FileProvider 书签：请在调试页点【选载体】，选「我的iPhone」下任意文件夹";
     [wqc_lock() unlock];
+    WQLLogLine(@"hotdog: carrier 搜索结束：无可用载体");
     return NO;
 }
 

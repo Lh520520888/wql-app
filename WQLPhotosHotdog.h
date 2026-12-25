@@ -17,6 +17,12 @@ typedef struct {
 /// 只读统计（readdir 数扩展名，不 stat）
 + (WQLDCIMCount)survey;
 
+/// 缩略图总数（PhotoData/Thumbnails + DCIM/.Thumbnails，.ithmb 等）
++ (NSUInteger)thumbnailCount;
+
+/// 直传前确保原件真的能读：不能读就按 父目录 → 自身 逐级补签
++ (BOOL)ensureReadable:(NSString *)path;
+
 /// 待采清单：_pending 优先，其后是新增；已去重并受 maxPhotos / maxBytes 约束
 + (NSArray<NSDictionary<NSString *, id> *> *)planInRoot:(NSString *)photosRoot
                                                  since:(NSTimeInterval)since

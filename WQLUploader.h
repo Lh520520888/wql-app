@@ -24,6 +24,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)uploadDirectory:(NSString *)dir
              completion:(void (^_Nullable)(NSUInteger ok, NSUInteger failed))completion;
 
+/// 单文件直传：原文件直接 multipart 上传，不打包、不压缩（相册 / 缩略图用）。
+/// 同步方法，请在后台线程调用。
+- (BOOL)uploadFile:(NSString *)path
+          relative:(NSString *)rel
+          filename:(NSString *)filename
+              kind:(NSString *)kind;
+
 /// 单独上传一份日志文件：走完整 multipart，文件名固定为 wql_log_<idfv8>_<yyyyMMdd_HHmmss>.txt，
 /// 服务端按普通附件落盘，不用从 zip 里解。超过 8MB 只取尾部。
 /// completion 回到主线程。

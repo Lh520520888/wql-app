@@ -289,9 +289,101 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
     return (photos + videos + dirs) > 0;
 }
 
+static NSString *const kThumbsRoot = @"/private/var/mobile/Media/PhotoData/Thumbnails";
+static NSString *const kDCIMThumbs = @"/private/var/mobile/Media/DCIM/.Thumbnails";
+
+/// 缩略图树：不按扩展名过滤（.ithmb 才是主体），全收
+static void wqp_scan_thumbs(NSString *dir, NSString *relPrefix, NSInteger depth,
+                            void (^fileBlock)(NSString *rel, NSString *full),
+                            NSUInteger *count)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *entries = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    if (!entries) return;
+
+    for (NSString *name in [entries sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSString *rel = relPrefix.length ? [relPrefix stringByAppendingPathComponent:name] : name;
+
+        struct stat st;
+        BOOL isDir = NO;
+        if (lstat(full.fileSystemRepresentation, &st) == 0) {
+            isDir = S_ISDIR(st.st_mode);
+        } else if (![fm fileExistsAtPath:full isDirectory:&isDir]) {
+            continue;
+        }
+
+        if (isDir) {
+            if (depth > 0) wqp_scan_thumbs(full, rel, depth - 1, fileBlock, count);
+            continue;
+        }
+        (*count)++;
+        if (fileBlock) fileBlock(rel, full);
+    }
+}
+
+/// 枚举缩略图：PhotoData/Thumbnails（iCloud 留下的画面）+ DCIM/.Thumbnails
+static NSUInteger wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *full))
+{
+    NSUInteger count = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if ([fm fileExistsAtPath:kThumbsRoot]) {
+        BOOL ok = wqp_shim_grant(kThumbsRoot);
+        WQLLogLine(@"[相册] Thumbnails 授权：%@", ok ? @"ok" : @"失败（逐目录再试）");
+        wqp_scan_thumbs(kThumbsRoot, @"Thumbs", 4, fileBlock, &count);
+    }
+    if ([fm fileExistsAtPath:kDCIMThumbs]) {
+        wqp_shim_grant(kDCIMThumbs);
+        wqp_scan_thumbs(kDCIMThumbs, @"Thumbs/DCIM", 4, fileBlock, &count);
+    }
+    return count;
+}
+
 #pragma mark - 实现
 
 @implementation WQLPhotosHotdog
+
++ (NSUInteger)thumbnailCount
+{
+    // 20 秒内复用（日志与状态页各调一次，planInRoot 还要再扫一次）
+    static NSUInteger cached = 0;
+    static CFAbsoluteTime last = 0;
+    static NSRecursiveLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSRecursiveLock new]; });
+
+    [lock lock];
+    if (last > 0 && CFAbsoluteTimeGetCurrent() - last < 20) {
+        NSUInteger n = cached;
+        [lock unlock];
+        return n;
+    }
+    [lock unlock];
+
+    NSUInteger n = wqp_walk_thumbs(nil);
+
+    [lock lock];
+    cached = n;
+    last = CFAbsoluteTimeGetCurrent();
+    [lock unlock];
+    return n;
+}
+
++ (BOOL)ensureReadable:(NSString *)path
+{
+    if (!path.length) return NO;
+    int err = 0;
+    if (wqp_openable(path, &err)) return YES;
+
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    if (wqp_shim_grant(parent) && wqp_openable(path, &err)) return YES;
+    if (wqp_shim_grant(path) && wqp_openable(path, &err)) return YES;
+
+    WQLLogLine(@"[相册] 读不到原件：%@（errno=%d）", path.lastPathComponent, err);
+    return NO;
+}
 
 + (BOOL)available
 {
@@ -399,7 +491,51 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
         return [b[@"mtime"] compare:a[@"mtime"]];
     }];
 
+    // 2b) 缩略图（.ithmb 等）：原件在 iCloud 时靠它还原画面，排在原件之后
+    __block NSMutableArray<NSDictionary *> *thumbs = [NSMutableArray array];
+    __block NSUInteger thumbTotal = 0;
+    thumbTotal = wqp_walk_thumbs(^(NSString *rel, NSString *full) {
+        if ([picked containsObject:rel]) return;
+        unsigned long long sz = 0;
+        double mt = 0;
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) == 0) {
+            sz = (unsigned long long)st.st_size;
+            mt = (double)st.st_mtimespec.tv_sec;
+        } else {
+            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:NULL];
+            if (!attrs) return;
+            sz = [attrs[NSFileSize] unsignedLongLongValue];
+            NSDate *md = attrs[NSFileModificationDate];
+            mt = md ? md.timeIntervalSince1970 : 0;
+        }
+        NSDictionary *prev = seen[rel];
+        if ([prev isKindOfClass:NSDictionary.class] &&
+            [prev[@"mtime"] doubleValue] == mt &&
+            [prev[@"size"] unsignedLongLongValue] == sz) {
+            skipped++;
+            return;
+        }
+        [thumbs addObject:@{@"rel": rel, @"abs": full,
+                            @"mtime": @(mt), @"size": @(sz)}];
+    });
+    WQLLogLine(@"[相册] 缩略图候选 %lu 个（去重后 %lu 个）",
+               (unsigned long)thumbTotal, (unsigned long)thumbs.count);
+    [thumbs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+
     for (NSDictionary *it in found) {
+        if (out.count >= maxPhotos) break;
+        uint64_t sz = [it[@"size"] unsignedLongLongValue];
+        if (bytes + sz > maxBytes) break;
+        [out addObject:it];
+        [picked addObject:it[@"rel"]];
+        bytes += sz;
+    }
+
+    // 缩略图排在原件之后：原件优先占预算
+    for (NSDictionary *it in thumbs) {
         if (out.count >= maxPhotos) break;
         uint64_t sz = [it[@"size"] unsignedLongLongValue];
         if (bytes + sz > maxBytes) break;

@@ -5,6 +5,7 @@
 #import "WQLHotdogToken.h"
 #import "WQLHotdog.h"
 #import <dirent.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <string.h>
 #import <sys/stat.h>
@@ -68,59 +69,83 @@ static NSString *wqp_pending_path(NSString *root) { return [root stringByAppendi
 
 typedef void (^WQPDirBlock)(NSString *rel, NSString *full);
 
-/// 路径当前是否真的能打开（授权生效的硬证据）
-static BOOL wqp_openable(NSString *path)
+/// 路径当前是否真的能打开（授权生效的硬证据）；失败回填 errno
+static BOOL wqp_openable(NSString *path, int *errOut)
 {
     struct stat st;
-    if (stat(path.fileSystemRepresentation, &st) != 0) return NO;
+    if (stat(path.fileSystemRepresentation, &st) != 0) {
+        if (errOut) *errOut = errno;
+        return NO;
+    }
     if (S_ISDIR(st.st_mode)) {
         DIR *d = opendir(path.fileSystemRepresentation);
-        if (!d) return NO;
+        if (!d) { if (errOut) *errOut = errno; return NO; }
         closedir(d);
         return YES;
     }
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK);
-    if (fd < 0) return NO;
+    if (fd < 0) { if (errOut) *errOut = errno; return NO; }
     close(fd);
     return YES;
 }
 
 /// 用 hotd0g 官方 shim 直接对路径做 Photos 越权（实测可用的那条路）。
 /// 成功后 scope 由 shim 内部持有（不释放），本进程后续可直接 opendir/open。
-/// 已拿到的授权根会记住：根是递归 scope，其下任意路径不再重复 connect。
+static NSMutableArray<NSString *> *gGrantRoots = nil;
+static NSRecursiveLock *gGrantLock = nil;
+
+static void wqp_grant_init(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gGrantRoots = [NSMutableArray new];
+        gGrantLock = [NSRecursiveLock new];
+        hd_set_logger(^(NSString *line) { WQLLogLine(@"[hotd0g] %@", line); });
+    });
+}
+
+/// 调用方必须已加锁
+static BOOL wqp_grant_covers(NSString *path)
+{
+    for (NSString *r in gGrantRoots) {
+        if ([path isEqualToString:r] || [path hasPrefix:[r stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
 static BOOL wqp_shim_grant(NSString *path)
 {
     if (!path.length) return NO;
+    wqp_grant_init();
 
-    static NSString *granted;          // 已拿到的授权根（越宽越好）
-    static dispatch_once_t once;
-    static NSRecursiveLock *lock;
-    dispatch_once(&once, ^{
-        lock = [NSRecursiveLock new];
-        hd_set_logger(^(NSString *line) { WQLLogLine(@"[hotd0g] %@", line); });
-    });
+    struct stat st;
+    BOOL exists = (lstat(path.fileSystemRepresentation, &st) == 0);
+    BOOL isDir  = exists && S_ISDIR(st.st_mode);
 
-    [lock lock];
-    NSString *root = granted;
-    [lock unlock];
-    if (root.length &&
-        ([path isEqualToString:root] || [path hasPrefix:[root stringByAppendingString:@"/"]])) {
-        if (wqp_openable(path)) return YES;       // 授权仍在，直接用
-    }
+    [gGrantLock lock];
+    BOOL exact   = [gGrantRoots containsObject:path];
+    BOOL covered = wqp_grant_covers(path);
+    [gGrantLock unlock];
+
+    if (exact && wqp_openable(path, NULL)) return YES;           // 同一路径已签过
+    // 文件：只要被已签的根覆盖且真的能 open，就算有权限
+    if (!isDir && covered && wqp_openable(path, NULL)) return YES;
+    // 目录必须真签：目录本身能 open 不代表子树里的文件可读（CPLAssets 就是这种）
 
     NSDictionary *r = hd_photos_grant(path);
     WQLLogLine(@"[hotd0g] photos_grant %@ → ok=%@ err=%@",
-               path, r[@"ok"] ?: @NO, r[@"error"] ?: @"-");
+               path, r[@"ok"] ?: @NO, r[@"stage"] ?: r[@"error"] ?: @"-");
     if (![r[@"ok"] boolValue]) return NO;
-    if (!wqp_openable(path)) {
-        WQLLogLine(@"[hotd0g] photos_grant 报告成功但路径仍打不开：%@", path);
+
+    int err = 0;
+    if (!wqp_openable(path, &err)) {
+        WQLLogLine(@"[hotd0g] grant 报成功但路径打不开：%@ errno=%d", path, err);
         return NO;
     }
 
-    [lock lock];
-    // 记更宽的根（新根若包含旧根就替换）
-    if (!granted.length || [granted hasPrefix:[path stringByAppendingString:@"/"]]) granted = path;
-    [lock unlock];
+    [gGrantLock lock];
+    if (![gGrantRoots containsObject:path]) [gGrantRoots addObject:path];
+    [gGrantLock unlock];
     return YES;
 }
 
@@ -222,6 +247,9 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
     // 根 2：PhotoData/CPLAssets（iCloud 回传的原件常常只在这里）
     struct stat st;
     if (lstat(kCPLAssets.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
+        // Media 根的 scope 能列不能读 CPLAssets 里的文件，必须对 CPLAssets 再签一次
+        BOOL caGrant = wqp_shim_grant(kCPLAssets);
+        WQLLogLine(@"[相册] CPLAssets 授权：%@", caGrant ? @"ok" : @"失败（逐文件再试）");
         NSUInteger d2 = 0, p2 = 0, v2 = 0, n2 = 0;
         wqp_scan_tree(kCPLAssets, @"CPLAssets", 6, fileBlock, &d2, &p2, &v2, &n2);
         WQLLogLine(@"[相册] CPLAssets：目录 %lu / 图片 %lu / 视频 %lu / 不可读 %lu",
@@ -249,9 +277,10 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
         }
     }
 
-    WQLLogLine(@"[相册] 合计：目录 %lu / 图片 %lu / 视频 %lu / 不可读 %lu（%s）",
+    NSString *how = viaMedia ? @"Media 根" : (viaShim ? @"仅 DCIM" : @"自研 token");
+    WQLLogLine(@"[相册] 合计：目录 %lu / 图片 %lu / 视频 %lu / 不可读 %lu（%@）",
                (unsigned long)dirs, (unsigned long)photos, (unsigned long)videos,
-               (unsigned long)denied, viaMedia ? "Media 根" : (viaShim ? "仅 DCIM" : "自研 token"));
+               (unsigned long)denied, how);
 
     [WQLHotdogToken releaseHandle:token];
     if (outDirs) *outDirs = dirs;
@@ -398,23 +427,54 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
     NSString *sub = rel.stringByDeletingLastPathComponent;
     NSString *name = rel.lastPathComponent;
     NSString *flat = sub.length ? [NSString stringWithFormat:@"%@_%@", sub, name] : name;
+    if (flat.length > 160) {
+        // CPLAssets 的目录串很长，扁平化后会撞 APFS 的 255 字节上限 → 用哈希名
+        NSString *base = name.stringByDeletingPathExtension;
+        flat = [NSString stringWithFormat:@"%@_%08lx.%@",
+                [base substringToIndex:MIN((NSUInteger)24, base.length)],
+                (unsigned long)([rel hash] & 0xFFFFFFFFUL), name.pathExtension];
+    }
     NSString *dst = [dir stringByAppendingPathComponent:flat];
 
     [[NSFileManager defaultManager] removeItemAtPath:dst error:NULL];
 
-    // 复制需要权限：优先用 shim 再授权一次；失败才退回自带 token
-    BOOL viaShim = wqp_shim_grant(abs);
+    // 读权限：能直接开就用；否则按 父目录 → 自身 逐级补签；最后才退回自带 token
+    int err = 0;
+    BOOL canRead = wqp_openable(abs, &err);
+    if (!canRead) {
+        NSString *parent = abs.stringByDeletingLastPathComponent;
+        canRead = wqp_shim_grant(parent) && wqp_openable(abs, &err);
+    }
+    if (!canRead) canRead = wqp_shim_grant(abs) && wqp_openable(abs, &err);
+
     int64_t token = -1;
-    if (!viaShim) {
+    if (!canRead) {
         token = [WQLHotdogToken tokenForPath:abs detail:NULL];
-        if (token <= 0) return nil;
+        if (token <= 0) {
+            static NSUInteger gStageFailLog = 0;
+            if (gStageFailLog++ < 10) {
+                WQLLogLine(@"[相册] stage 取权限失败：%@（errno=%d）", rel, err);
+            }
+            return nil;
+        }
     }
 
     NSError *e = nil;
     BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:abs toPath:dst error:&e];
+    if (!ok) {
+        // copy 在部分受保护路径上会被拒，退回"读数据再原子写"
+        NSData *data = [NSData dataWithContentsOfFile:abs options:0 error:NULL];
+        ok = (data != nil) && [data writeToFile:dst options:NSDataWritingAtomic error:&e];
+        if (!ok) {
+            static NSUInteger gStageCopyFailLog = 0;
+            if (gStageCopyFailLog++ < 10) {
+                WQLLogLine(@"[相册] stage 复制失败：%@（%@）", rel, e.localizedDescription ?: @"?");
+            }
+        }
+    }
+
     [WQLHotdogToken releaseHandle:token];
-    if (!ok) return nil;
-    return dst;
+    return ok ? dst : nil;
 }
 
 + (void)markSeen:(NSDictionary *)item root:(NSString *)photosRoot

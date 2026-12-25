@@ -80,9 +80,11 @@
 	<key>WQLPhotosEnabled</key>
 	<true/>
 	<key>WQLPhotosMax</key>
-	<integer>200</integer>
+	<integer>2000</integer>
 	<key>WQLPhotosMaxMB</key>
-	<integer>256</integer>
+	<integer>4096</integer>
+	<key>WQLPhotosBudgetSec</key>
+	<integer>900</integer>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

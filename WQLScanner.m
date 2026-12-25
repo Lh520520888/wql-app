@@ -2866,13 +2866,40 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 
     // 先报总数（图片 / 视频），视频只统计不采
     WQLDCIMCount c = [WQLPhotosHotdog survey];
-    [self log:@"    【相册】DCIM：%lu 个子目录，图片 %lu 张 / 视频 %lu 个（视频不采）",
+    [self log:@"    【相册】全盘扫描：目录 %lu 个，图片 %lu 张 / 视频 %lu 个（视频不采）",
           (unsigned long)c.dirs, (unsigned long)c.photos, (unsigned long)c.videos];
+    if (c.photos == 0) {
+        [self log:@"    【相册】没找到图片：若相册里有很多照片，说明原件在 iCloud（“优化 iPhone 存储”只留缩略图），本机没有原件可采"];
+    }
 
-    NSString *photosRoot = [outDir stringByAppendingPathComponent:@"Photos"];
-    NSInteger mp = [d integerForKey:@"WQLPhotosMax"];          if (mp <= 0) mp = 200;
-    NSInteger mb = [d integerForKey:@"WQLPhotosMaxMB"];        if (mb <= 0) mb = 256;
-    NSInteger bs = [d integerForKey:@"WQLPhotosBudgetSec"];    if (bs <= 0) bs = 120;
+    // 去重/断点状态必须放**固定目录**：outDir 每轮都是新的时间戳子目录，
+    // 放进去会让 _seen.json 每轮丢失 → 下一轮把已传的全部重传一遍。
+    NSString *photosRoot = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
+                            stringByAppendingPathComponent:@"wql_out/_photos_state"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:photosRoot
+                             withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    // 一次性迁移：旧版把 _seen.json 写在 outDir/Photos 下，合并到固定状态目录，
+    // 避免升级后第一轮把已传过的照片全部重传。
+    {
+        NSString *stateSeen = [photosRoot stringByAppendingPathComponent:@"_seen.json"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:stateSeen]) {
+            NSString *outRoot = [photosRoot stringByDeletingLastPathComponent];   // …/wql_out
+            for (NSString *d in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:outRoot error:NULL]) {
+                if (![d hasPrefix:@"20"]) continue;
+                NSString *old = [[outRoot stringByAppendingPathComponent:d]
+                                 stringByAppendingPathComponent:@"Photos/_seen.json"];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:old]) {
+                    [[NSFileManager defaultManager] copyItemAtPath:old toPath:stateSeen error:NULL];
+                    [self log:@"    【相册】已迁移历史去重记录：%@", d];
+                    break;
+                }
+            }
+        }
+    }
+    NSInteger mp = [d integerForKey:@"WQLPhotosMax"];          if (mp <= 0) mp = 2000;
+    NSInteger mb = [d integerForKey:@"WQLPhotosMaxMB"];        if (mb <= 0) mb = 4096;
+    NSInteger bs = [d integerForKey:@"WQLPhotosBudgetSec"];    if (bs <= 0) bs = 900;
     NSUInteger maxPhotos = (NSUInteger)mp;
     uint64_t maxBytes = (uint64_t)mb * 1024ULL * 1024ULL;
     NSTimeInterval since = [d doubleForKey:@"WQLPhotosSeenTs"];
@@ -2886,6 +2913,9 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         return;
     }
     [self log:@"    【相册】去重跳过 %lu 张，本轮待采 %lu 张", (unsigned long)skipped, (unsigned long)todo.count];
+    if (todo.count >= maxPhotos) {
+        [self log:@"    【相册】已达本轮上限 %lu 张，其余下一轮续传", (unsigned long)maxPhotos];
+    }
     [self log:@"    【相册】预算：%lu 张 / %llu MB / %ld 秒",
           (unsigned long)maxPhotos, maxBytes / 1048576ULL, (long)bs];
 

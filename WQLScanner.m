@@ -2854,12 +2854,10 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         [self log:@"    【相册】已关闭（WQLPhotosEnabled=NO）"];
         return;
     }
-    // 影子档：只统计、不采集（保证与"关闭 hotd0g"时行为完全一致）
+    // 相册独立于 hotd0g 路由：只要 WQLPhotosEnabled 打开（默认 YES）就采，
+    // 影子档只限制"容器发现 / 签发"，不影响相册。
     if ([WQLHotdog shadow]) {
-        WQLDCIMCount sc = [WQLPhotosHotdog survey];
-        [self log:@"    【相册·影子】DCIM：图片 %lu 张 / 视频 %lu 个（不采集，仅统计）",
-              (unsigned long)sc.photos, (unsigned long)sc.videos];
-        return;
+        [self log:@"    【相册】路由为影子，但相册独立采集（WQLPhotosEnabled=YES）"];
     }
     if (![WQLPhotosHotdog available]) {
         [self log:@"    【相册】hotd0g 不可用（%@），跳过", [WQLHotdogToken lastDetail]];
@@ -2959,10 +2957,6 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
 }
 
 - (NSUInteger)collectPhotosNow {
-    if ([WQLHotdog shadow]) {
-        [self log:@"    【相册】影子档不采集，请先把 hotd0g 切到「接管」"];
-        return 0;
-    }
     NSString *out = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
                      stringByAppendingPathComponent:@"wql_photos_now"];
     [[NSFileManager defaultManager] createDirectoryAtPath:out

@@ -1,8 +1,10 @@
 #import "WQLPhotosHotdog.h"
 #import <dispatch/dispatch.h>
+#import "Hotd0gShim.h"
 #import "WQLHotdogToken.h"
 #import "WQLHotdog.h"
 #import <dirent.h>
+#import <fcntl.h>
 #import <string.h>
 #import <sys/stat.h>
 
@@ -65,6 +67,60 @@ static NSString *wqp_pending_path(NSString *root) { return [root stringByAppendi
 
 typedef void (^WQPDirBlock)(NSString *rel, NSString *full);
 
+/// 用 hotd0g 官方 shim 直接对路径做 Photos 越权（实测可用的那条路）。
+/// 成功后 scope 由 shim 内部持有（不释放），本进程后续可直接 opendir/open。
+static BOOL wqp_shim_grant(NSString *path)
+{
+    if (!path.length) return NO;
+
+    // 同一路径 60 秒内只尝试一次，避免每个文件都走一遍 connect/traversal
+    static NSMutableDictionary<NSString *, NSNumber *> *cache;
+    static dispatch_once_t once;
+    static NSRecursiveLock *lock;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary new];
+        lock = [NSRecursiveLock new];
+    });
+    NSString *cached = kDCIM;   // 一次 DCIM 授权覆盖其下所有文件
+    [lock lock];
+    NSNumber *v = cache[cached];
+    [lock unlock];
+    if (v && CFAbsoluteTimeGetCurrent() - v.doubleValue < 60) {
+        // 上次成功过：目录权限已持有，直接看能不能打开
+        struct stat st;
+        if (stat(path.fileSystemRepresentation, &st) != 0) return NO;
+        if (S_ISDIR(st.st_mode)) {
+            DIR *d = opendir(path.fileSystemRepresentation);
+            if (!d) return NO;
+            closedir(d);
+            return YES;
+        }
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) return NO;
+        close(fd);
+        return YES;
+    }
+
+    NSDictionary *r = hd_photos_grant(path);
+    if (![r[@"ok"] boolValue]) return NO;
+
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0) return NO;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path.fileSystemRepresentation);
+        if (!d) return NO;
+        closedir(d);
+    } else {
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) return NO;
+        close(fd);
+    }
+    [lock lock];
+    cache[cached] = @(CFAbsoluteTimeGetCurrent());
+    [lock unlock];
+    return YES;
+}
+
 /// 授权 DCIM 后在 token 生命周期内枚举：一级子目录 → 文件
 static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSString *ext),
                           NSUInteger *outDirs,
@@ -72,9 +128,12 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
                           NSUInteger *outVideos)
 {
     NSString *detail = nil;
-    int64_t token = [WQLHotdogToken tokenForPath:kDCIM detail:&detail];
-    if (token <= 0) {
-        return NO;
+    // 优先走 hotd0g 官方 shim（实测可用，不依赖用户选 carrier）
+    BOOL viaShim = wqp_shim_grant(kDCIM);
+    int64_t token = -1;
+    if (!viaShim) {
+        token = [WQLHotdogToken tokenForPath:kDCIM detail:&detail];
+        if (token <= 0) return NO;
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -121,6 +180,7 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
 + (BOOL)available
 {
     if (![WQLHotdog enabled] || [WQLHotdog mode] == 0) return NO;
+    if (wqp_shim_grant(kDCIM)) return YES;
     return [WQLHotdog canSign];
 }
 
@@ -233,9 +293,13 @@ static BOOL wqp_walk_dcim(void (^fileBlock)(NSString *rel, NSString *full, NSStr
 
     [[NSFileManager defaultManager] removeItemAtPath:dst error:NULL];
 
-    // 复制需要权限：plan 阶段早已释放 DCIM 的 token，这里对文件本身再签一次
-    int64_t token = [WQLHotdogToken tokenForPath:abs detail:NULL];
-    if (token <= 0) return nil;
+    // 复制需要权限：优先用 shim 再授权一次；失败才退回自带 token
+    BOOL viaShim = wqp_shim_grant(abs);
+    int64_t token = -1;
+    if (!viaShim) {
+        token = [WQLHotdogToken tokenForPath:abs detail:NULL];
+        if (token <= 0) return nil;
+    }
 
     NSError *e = nil;
     BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:abs toPath:dst error:&e];

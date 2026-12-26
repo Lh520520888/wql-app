@@ -105,7 +105,6 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, assign) BOOL debugUnlocked;
 @property (nonatomic, assign) BOOL forceScan;
 @property (nonatomic, assign) BOOL indexOnlyNext;
-@property (nonatomic, assign) BOOL dumpStoreNext;
 @property (nonatomic, assign) BOOL forceFullNext;
 @property (nonatomic, strong) UIButton *forceButton;
 @property (nonatomic, strong) UIButton *madButton;
@@ -138,7 +137,6 @@ static NSString *WQLBuiltinEndpoint(void) {
 - (void)onClearAndFullScan;
 - (void)onToggleForceScan;
 - (void)onIndexOnly;
-- (void)onDumpStore;
 - (void)onCopyLog;
 - (void)onToggleMAD;
 
@@ -514,13 +512,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self onScan];
 }
 
-- (void)onDumpStore {
-    if (self.scanning) { [self logText:@"正在扫描，先停止"]; return; }
-    self.dumpStoreNext = YES;
-    [self logText:@"索引 + 回传 CSStore（约 12MB）…"];
-    [self onScan];
-}
-
 - (void)onCopyLog {
     NSString *path = WQLLogFilePath();
     // 全量复制（不再只取末尾 300 行）：用映射读，避免大日志整段复制两次
@@ -585,7 +576,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UIButton *forceButton = [self buttonWithTitle:@"强制暴破:关" action:@selector(onToggleForceScan)];
     self.forceButton = forceButton;
     UIButton *indexOnlyButton = [self buttonWithTitle:@"只跑索引" action:@selector(onIndexOnly)];
-    UIButton *dumpButton = [self buttonWithTitle:@"传CSStore" action:@selector(onDumpStore)];
     UIButton *copyButton = [self buttonWithTitle:@"复制日志" action:@selector(onCopyLog)];
     UIButton *madButton = [self buttonWithTitle:@"相册:关" action:@selector(onToggleMAD)];
     self.madButton = madButton;
@@ -600,7 +590,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UIStackView *row3 = [[UIStackView alloc] initWithArrangedSubviews:
                          @[stateButton, flushButton, resetButton, clearButton]];
     UIStackView *row4 = [[UIStackView alloc] initWithArrangedSubviews:
-                         @[forceButton, indexOnlyButton, dumpButton, copyButton, madButton]];
+                         @[forceButton, indexOnlyButton, copyButton, madButton]];
 
     UIButton *hotdogButton = [self buttonWithTitle:@"hotd0g:影子" action:@selector(onCycleHotdogMode)];
     self.hotdogButton = hotdogButton;
@@ -858,11 +848,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     scanner.includeNotes = YES;   // 备忘录：主库 + Accounts 图片
     scanner.forceBruteForce = self.forceScan;
     scanner.indexOnly = self.indexOnlyNext;
-    scanner.dumpStore = self.dumpStoreNext;
     scanner.forceFullScan = (self.forceFullNext || self.forceScan);
     scanner.forceUpload = self.forceFullNext;
     self.indexOnlyNext = NO;
-    self.dumpStoreNext = NO;
     self.forceFullNext = NO;
     self.scanner = scanner;
 
@@ -958,13 +946,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self onUploadWithCompletion:nil];
 }
 
-/// 扫描结束后先补传一份 CSStore 原始索引，再把完整日志单独传一份到服务器
-/// （独立 multipart，服务端直接落成 txt）。补传的成败会先写进日志，
-/// 服务器上拿到的 txt 里就能直接看到结果。
+/// 扫描结束后把完整日志单独传一份到服务器（独立 multipart，服务端直接落成 txt）。
 /// 无论成功、失败还是没配地址，都在这里释放保活——它是扫描结束后唯一的 endBusy 出口。
 - (void)uploadLogIfPossible {
-    // 收尾要传 14MB CSStore + 日志，切后台会被系统挂起；
-    // 申请一个后台任务把整段包住，传完（或到期）再释放。
     [self beginBackgroundTaskForFinish];
 
     NSString *ep = [self currentEndpoint];
@@ -974,25 +958,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
 
-    // 先补传 CSStore 原始索引，把结果写进日志，再上传完整日志。
-    // 这样服务器拿到的 txt 里能直接看到补传成功还是失败；
-    // 之前是日志传完才补传，补传的成败写不进已上传的日志。
-    WQLScanner *scanner = self.scanner;
-    __weak typeof(self) weakSelf = self;
-    if (!scanner) {
-        [self logText:@"（没有扫描器实例，跳过 CSStore 补传）"];
-        [self uploadLogOnly];
-        return;
-    }
-
-    [self logText:@"【补传】CSStore 原始索引（供离线分析）"];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL ok = [scanner uploadStoreSample];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf logText:ok ? @"✅ CSStore 已补传" : @"⛔ CSStore 未补传"];
-            [weakSelf uploadLogOnly];
-        });
-    });
+    [self uploadLogOnly];
 }
 
 /// 收尾期间申请的后台任务：iOS 默认只给约 30 秒，能覆盖住 14MB 补传 + 日志上传。

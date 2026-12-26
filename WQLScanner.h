@@ -24,9 +24,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 调试：只跑索引发现，不采集、不扫描
 @property (nonatomic, assign) BOOL indexOnly;
 
-/// 调试：索引成功也把 csstore 回传一份
-@property (nonatomic, assign) BOOL dumpStore;
-
 /// 强制完整流程：忽略路径缓存、忽略指纹去重（24h 后的那一轮用）
 @property (nonatomic, assign) BOOL forceFullScan;
 @property (nonatomic, assign) BOOL forceUpload;
@@ -68,10 +65,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 主流程。返回每个容器的记录字典：bundleId / path / target / status / files / bytes
 - (NSArray<NSDictionary<NSString *, id> *> *)scanWithOutputDirectory:(NSString *)outDir;
-
-/// 回传本轮索引里找到的 CSStore 原始文件 + 解析诊断（_wql_index.txt）。
-/// 由调用方在完整日志上传完成后调用；没有可回传的 store 时会自行跳过。
-- (BOOL)uploadStoreSample;
 
 @end
 

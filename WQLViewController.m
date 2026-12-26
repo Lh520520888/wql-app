@@ -356,7 +356,6 @@ static NSString *WQLBuiltinEndpoint(void) {
         if (pc > 0) {
             [weakSelf appendLog:[NSString stringWithFormat:
                 @"【相册】检测到 %lu 个未传完（进程被杀遗留），后台续传…", (unsigned long)pc]];
-            flusher.quietPhotoProgress = YES;
             NSUInteger n = [flusher collectPhotosNow];
             [weakSelf appendLog:[NSString stringWithFormat:
                 @"【相册】续传已投递 %lu 个（上传在后台串行进行）", (unsigned long)n]];

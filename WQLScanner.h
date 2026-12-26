@@ -60,9 +60,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 调试：立即采一次相册，返回本轮投递的张数（上传在后台串行进行）
 - (NSUInteger)collectPhotosNow;
 
-/// 续传模式：几千条时不要把每张都刷到 UI（每 50 张打一行）
-@property (nonatomic, assign) BOOL quietPhotoProgress;
-
 /// 主流程。返回每个容器的记录字典：bundleId / path / target / status / files / bytes
 - (NSArray<NSDictionary<NSString *, id> *> *)scanWithOutputDirectory:(NSString *)outDir;
 

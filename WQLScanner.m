@@ -579,6 +579,8 @@ static NSDictionary<NSString *, NSString *> *WQLAutoLayoutMap(NSData *data,
 @property (nonatomic, copy) NSString *storeSampleContainer;
 @property (nonatomic, copy) NSString *storeSampleName;
 @property (nonatomic, copy) NSString *storeSampleDiag;
+/// 相册直传已完成数（完成回调在串行上传队列里递增，无竞争）
+@property (nonatomic, assign) NSUInteger photoDone;
 @end
 
 @implementation WQLScanner
@@ -800,21 +802,18 @@ static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
         NSString *name = [rel stringByReplacingOccurrencesOfString:@"/" withString:@"__"];
         if (name.length > 120) name = [name substringFromIndex:name.length - 120];
 
-        // 每张都先说"开始"，并挂一个 20 秒心跳：网络在等的时候不会一行都不出
-        NSUInteger seq = wql_hb_begin();
-        [strongSelf log:@"    ⏫ 开始上传 %@（%@）", rel, [strongSelf humanBytes:bytes]];
-        wql_hb_tick(strongSelf, rel, bytes, seq, 20);
+        // 只给大文件（≥2MB）打开始行 + 20 秒心跳：小文件由调用方的里程碑汇总，
+        // 否则几千张 × 3 行会把日志刷爆。
+        if (bytes >= 2ULL * 1024 * 1024) {
+            NSUInteger seq = wql_hb_begin();
+            [strongSelf log:@"    ⏫ %@（%@）上传中…", rel, [strongSelf humanBytes:bytes]];
+            wql_hb_tick(strongSelf, rel, bytes, seq, 20);
+        }
 
         BOOL ok = up.endpoint.length &&
                   [up uploadFile:path relative:rel filename:name kind:@"photos"];
 
         wql_hb_begin();   // 让心跳失效
-
-        if (ok) {
-            [strongSelf log:@"    ✔ 上传成功 %@（%@）", wallet, [strongSelf humanBytes:bytes]];
-        } else {
-            [strongSelf log:@"    ⚠️ 直传失败 %@，留待续传", wallet];
-        }
         if (completion) completion(ok);
     });
 }
@@ -2970,8 +2969,10 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
     NSMutableArray<NSString *> *allFiles = [NSMutableArray array];
     uint64_t total = 0;
     NSUInteger sent = 0, failed = 0;
+    self.photoDone = 0;
     NSString *root = photosRoot;
 
+    __weak typeof(self) weakScanner = self;
     for (NSDictionary<NSString *, id> *item in todo) {
         if (deadline > 0 && [[NSDate date] timeIntervalSince1970] > deadline) {
             [self log:@"    【相册】时间预算到，剩余留待下次续传"];
@@ -2997,11 +2998,6 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         [allFiles addObject:abs];
 
         BOOL isThumb = [rel hasPrefix:@"Thumbs/"];
-        if (!self.quietPhotoProgress || sent == 1 || (sent % 50) == 0 ||
-            sent == todo.count) {
-            [self log:@"    【相册】%lu/%lu  %@  %@",
-                  (unsigned long)sent, (unsigned long)todo.count, rel, [self humanBytes:sz]];
-        }
 
         [self enqueueDirectUploadOfPath:abs
                                     rel:rel
@@ -3009,8 +3005,19 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                                   bytes:sz
                              completion:^(BOOL ok) {
             [WQLPhotosHotdog clearInFlight:rel];
-            if (ok) [WQLPhotosHotdog markSeen:item root:root];
-            else    [WQLPhotosHotdog keepPending:item root:root];
+            __strong typeof(weakScanner) s = weakScanner;
+            if (!s) return;
+            if (ok) {
+                [WQLPhotosHotdog markSeen:item root:root];
+                if (sz >= 2ULL * 1024 * 1024)
+                    [s log:@"    ✔ %@（%@）", rel, [s humanBytes:sz]];
+                NSUInteger done = ++s.photoDone;
+                if (done == 1 || (done % 50) == 0)
+                    [s log:@"    【相册】已完成 %lu/%lu", (unsigned long)done, (unsigned long)todo.count];
+            } else {
+                [WQLPhotosHotdog keepPending:item root:root];
+                [s log:@"    ⚠️ 直传失败 %@，留待续传", rel];
+            }
         }];
     }
 

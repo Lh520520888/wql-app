@@ -26,6 +26,12 @@ typedef struct {
 /// 已成功记录条数（_seen.jsonl + _seen.json 合并后的条数）
 + (NSUInteger)seenCount;
 
+/// 并发防重：另一条通道（启动续传 vs 扫描的相册阶段）正在传/已排队的条目。
+/// 入队时 mark，完成（成功或失败）时 clear；planInRoot 会跳过这些条目。
++ (BOOL)isInFlight:(NSString *)rel;
++ (void)markInFlight:(NSString *)rel;
++ (void)clearInFlight:(NSString *)rel;
+
 /// 缩略图总数（PhotoData/Thumbnails + DCIM/.Thumbnails，.ithmb 等）
 + (NSUInteger)thumbnailCount;
 

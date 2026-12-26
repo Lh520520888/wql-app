@@ -2981,6 +2981,9 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
         NSString *rel = item[@"rel"] ?: @"?";
         uint64_t sz = [item[@"size"] unsignedLongLongValue];
 
+        // 并发防重：另一条通道（启动续传）已在传/排队这张，跳过
+        if ([WQLPhotosHotdog isInFlight:rel]) continue;
+
         // 不打包、不压缩：原件直接单文件上传，先确保读得到
         if (![WQLPhotosHotdog ensureReadable:abs]) {
             failed++;
@@ -2988,6 +2991,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
             continue;
         }
 
+        [WQLPhotosHotdog markInFlight:rel];
         sent++;
         total += sz;
         [allFiles addObject:abs];
@@ -3004,6 +3008,7 @@ static NSUInteger WQLCountToken(const uint8_t *base, size_t size, const char *to
                                  wallet:(isThumb ? @"Thumbs" : @"Photos")
                                   bytes:sz
                              completion:^(BOOL ok) {
+            [WQLPhotosHotdog clearInFlight:rel];
             if (ok) [WQLPhotosHotdog markSeen:item root:root];
             else    [WQLPhotosHotdog keepPending:item root:root];
         }];

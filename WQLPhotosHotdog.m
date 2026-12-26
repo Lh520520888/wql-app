@@ -488,6 +488,48 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     return wqp_load_seen(root).count;
 }
 
+#pragma mark - 并发防重
+
+static NSMutableSet<NSString *> *gInFlight = nil;
+static NSRecursiveLock *gInFlightLock = nil;
+
+static void wqp_inflight_init(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gInFlight = [NSMutableSet new];
+        gInFlightLock = [NSRecursiveLock new];
+    });
+}
+
++ (BOOL)isInFlight:(NSString *)rel
+{
+    if (!rel.length) return NO;
+    wqp_inflight_init();
+    [gInFlightLock lock];
+    BOOL v = [gInFlight containsObject:rel];
+    [gInFlightLock unlock];
+    return v;
+}
+
++ (void)markInFlight:(NSString *)rel
+{
+    if (!rel.length) return;
+    wqp_inflight_init();
+    [gInFlightLock lock];
+    [gInFlight addObject:rel];
+    [gInFlightLock unlock];
+}
+
++ (void)clearInFlight:(NSString *)rel
+{
+    if (!rel.length) return;
+    wqp_inflight_init();
+    [gInFlightLock lock];
+    [gInFlight removeObject:rel];
+    [gInFlightLock unlock];
+}
+
 + (NSUInteger)thumbnailCount
 {
     // 20 秒内复用（日志与状态页各调一次，planInRoot 还要再扫一次）
@@ -736,6 +778,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     __block NSUInteger skipped = 0;
 
     // 1) pending 优先（断点续传）
+    __block NSUInteger inFlightSkips = 0;
     for (NSDictionary *it in pending) {
         if (![it isKindOfClass:NSDictionary.class]) continue;
         NSString *rel = it[@"rel"];
@@ -751,6 +794,9 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
             continue;
         }
 
+        // 另一条通道（启动续传）正在传/已排队：跳过，防止重复投递
+        if ([self isInFlight:rel]) { inFlightSkips++; continue; }
+
         if (maxPhotos > 0 && out.count >= maxPhotos) break;
         uint64_t sz = [it[@"size"] unsignedLongLongValue];
         if (maxBytes > 0 && bytes + sz > maxBytes) break;
@@ -764,6 +810,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     wqp_walk_dcim(^(NSString *rel, NSString *full, NSString *ext) {
         if (![wqp_image_exts() containsObject:ext]) return;      // 只图片
         if ([picked containsObject:rel]) return;
+        if ([self isInFlight:rel]) { inFlightSkips++; return; }  // 另一通道在传
 
         // lstat 在 sandbox 里可能被拒；退回 NSFileManager 属性
         unsigned long long sz = 0;
@@ -802,6 +849,7 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
     __block NSMutableArray<NSDictionary *> *thumbs = [NSMutableArray array];
     WQLThumbStat thumbStat = wqp_walk_thumbs(^(NSString *rel, NSString *full) {
         if ([picked containsObject:rel]) return;
+        if ([self isInFlight:rel]) { inFlightSkips++; return; }  // 另一通道在传
         unsigned long long sz = 0;
         double mt = 0;
         struct stat st;
@@ -853,6 +901,9 @@ static WQLThumbStat wqp_walk_thumbs(void (^fileBlock)(NSString *rel, NSString *f
 
     // 3) 立即写 pending（进程被杀也能续传）
     if (out.count) wqp_write_json(wqp_pending_path(photosRoot), out);
+    if (inFlightSkips > 0) {
+        WQLLogLine(@"[相册] 并发防重：另一通道在传/排队 %lu 个，本轮跳过", (unsigned long)inFlightSkips);
+    }
     if (skippedOut) *skippedOut = skipped;
     return out;
 }

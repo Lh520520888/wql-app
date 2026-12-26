@@ -307,8 +307,9 @@ static NSString *WQLBuiltinEndpoint(void) {
 
 #pragma mark - 自动采集状态机
 
-/// 首轮全扫 → 之后每 24 小时增量扫 → 其余时间只补传。
-/// 判断只看「上次成功完成的时间」，不受用户操作影响。
+/// 首轮/断点 → 续扫；其余每次启动例行重扫一轮。
+/// 钱包有指纹去重、相册有 _seen 去重，重跑只采新增，无副作用（24h 冷却已移除）。
+/// 恢复场景（断点 / 待重传 / 相册 _pending）在 flushPendingIfPossible 里照常先走。
 - (void)autoCollectIfNeeded {
     if (self.scanning) return;
 
@@ -324,8 +325,6 @@ static NSString *WQLBuiltinEndpoint(void) {
     BOOL firstDone = [d boolForKey:@"WQLFirstRunDone"];
     BOOL interrupted = [d boolForKey:@"WQLScanInterrupted"];
     BOOL hasCp = [WQLPathLeak hasCheckpoint];
-    double last = [d doubleForKey:@"WQLLastScanEnd"];
-    double since = last > 0 ? ([[NSDate date] timeIntervalSince1970] - last) : DBL_MAX;
 
     if (!firstDone || interrupted || hasCp) {
         [self logText:hasCp ? @"【自动采集】检测到断点，继续上次的全量扫描"
@@ -335,19 +334,9 @@ static NSString *WQLBuiltinEndpoint(void) {
         return;
     }
 
-    if (since >= 24 * 3600) {
-        [self logText:[NSString stringWithFormat:
-                       @"【自动采集】距上次完成 %.1f 小时，重跑完整流程", since / 3600.0]];
-        [self setStatus:@"自动采集：完整采集准备中"];
-        self.forceFullNext = YES;   // 忽略缓存与指纹，全部重传
-        [self onScan];
-        return;
-    }
-
-    [self logText:[NSString stringWithFormat:
-                   @"【自动采集】距上次完成 %.1f 小时（<24h），本轮只补传未成功的包",
-                   since / 3600.0]];
-    [self setStatus:@"空闲（24 小时内已采集过，相册续传已处理）"];
+    [self logText:@"【自动采集】例行重扫：钱包指纹 / 相册去重会自动跳过未变化内容"];
+    [self setStatus:@"自动采集：例行重扫准备中"];
+    [self onScan];
 }
 
 - (void)flushPendingIfPossible {

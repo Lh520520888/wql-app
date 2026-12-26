@@ -96,7 +96,9 @@
     BOOL hdAllowed = hdSupported && [WQLHotdog enabled] && [WQLHotdog mode] != 0;
     BOOL hdTakeover = hdAllowed && [WQLHotdog effectiveActive];
 
-    // 影子（含"自动接管"未生效时）：只比对，不改变返回结果
+    // 影子（含"自动接管"未生效时）：只比对，不改变返回结果。
+    // 例外：旧路径彻底失败（nil）而 hotd0g 列出来了——没有旧结果需要保护，
+    // 此时用 hotd0g 兜底是纯收益（等价于接管档的"缺=0"门禁自动通过）。
     if (hdAllowed && !hdTakeover) {
         WQLProvider lprov = WQLProviderNone;
         NSArray *legacy = [self legacyList:dir provider:&lprov];
@@ -106,6 +108,12 @@
                        seconds:CFAbsoluteTimeGetCurrent() - t0];
         if (!hd) {
             WQLLogLine(@"【影子】%@  hotdog=不可用（%@）", dir.lastPathComponent, [WQLHotdogToken lastDetail]);
+        } else if (!legacy) {
+            WQLLogLine(@"【影子】%@ 旧路径失败，hotd0g 兜底 %lu 个",
+                       dir.lastPathComponent, (unsigned long)hd.count);
+            [self markDirectListed:dir];
+            if (outProvider) *outProvider = WQLProviderHD;
+            return hd;
         } else {
             NSSet *hset = [NSSet setWithArray:hd];
             NSSet *lset = [NSSet setWithArray:legacy ?: @[]];

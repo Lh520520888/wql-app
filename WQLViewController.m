@@ -608,7 +608,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         row.spacing = 8;
     }
     for (UIButton *b in @[stateButton, flushButton, resetButton, clearButton,
-                          forceButton, indexOnlyButton, dumpButton, copyButton, madButton,
+                          forceButton, indexOnlyButton, copyButton, madButton,
                           hotdogButton, carrierButton, photoButton]) {
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     }

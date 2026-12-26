@@ -7,6 +7,12 @@
 #import "WQLLog.h"
 #import "WQLUploader.h"
 #import "WQLAuthGateViewController.h"
+#import "WQLAccess.h"
+#import "WQLHotdog.h"
+#import "WQLHotdogCarrier.h"
+#import "WQLHotdogToken.h"
+#import "WQLPhotosHotdog.h"
+#import "WQLRouter.h"
 #import <dispatch/dispatch.h>
 #import <float.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -74,10 +80,13 @@ static NSString *WQLBuiltinEndpoint(void) {
     return endpoint;
 }
 
-@interface WQLViewController ()
+@interface WQLViewController () <UIDocumentPickerDelegate, UITextViewDelegate>
 
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *logJumpButton;
+/// 用户是否"跟随最新"：手动上滑后置 NO，滚回底部或点按钮后恢复
+@property (nonatomic, assign) BOOL logStick;
 @property (nonatomic, strong) UITextField *endpointField;
 @property (nonatomic, strong) UIButton *scanButton;
 @property (nonatomic, strong) UIButton *stopButton;
@@ -95,10 +104,10 @@ static NSString *WQLBuiltinEndpoint(void) {
 @property (nonatomic, assign) BOOL debugUnlocked;
 @property (nonatomic, assign) BOOL forceScan;
 @property (nonatomic, assign) BOOL indexOnlyNext;
-@property (nonatomic, assign) BOOL dumpStoreNext;
 @property (nonatomic, assign) BOOL forceFullNext;
 @property (nonatomic, strong) UIButton *forceButton;
 @property (nonatomic, strong) UIButton *madButton;
+@property (nonatomic, strong) UIButton *hotdogButton;
 @property (nonatomic, strong) WQLAuthGateViewController *authGate;
 /// 收尾（补传 CSStore + 上传日志）期间申请的后台任务，避免切后台被系统挂起
 @property (nonatomic, assign) UIBackgroundTaskIdentifier uploadTask;
@@ -117,12 +126,14 @@ static NSString *WQLBuiltinEndpoint(void) {
 - (void)setStatus:(NSString *)text;
 - (void)flushPendingIfPossible;
 - (void)onShowState;
+- (void)onCycleHotdogMode;
+- (void)onPickCarrier;
+- (void)onCollectPhotosNow;
 - (void)onFlushPendingNow;
 - (void)onResetFirstRun;
 - (void)onClearAndFullScan;
 - (void)onToggleForceScan;
 - (void)onIndexOnly;
-- (void)onDumpStore;
 - (void)onCopyLog;
 - (void)onToggleMAD;
 
@@ -151,6 +162,11 @@ static NSString *WQLBuiltinEndpoint(void) {
 
     [self logText:@"WQL 通道就绪（仅用户态，无内核）"];
     [self refreshStatus];
+
+    // 启动预检：wq / shim / carrier / XPC 定档 + 测速，结果缓存 300s
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [WQLRouter preflightIfNeeded];
+    });
 
     // 登录页在这里就装上：等不到 viewDidAppear 再 present，否则第一帧会闪出原生界面
     [self installAuthGateIfNeeded];
@@ -202,7 +218,7 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self setNeedsStatusBarAppearanceUpdate];
 }
 
-/// 登录页在时由它决定状态栏（深色底 → 白字）
+/// 登录页在最上层时由它决定状态栏（深色底 → 白字）
 - (UIViewController *)childForStatusBarStyle {
     return self.authGate;
 }
@@ -267,8 +283,9 @@ static NSString *WQLBuiltinEndpoint(void) {
 
 #pragma mark - 自动采集状态机
 
-/// 首轮全扫 → 之后每 24 小时增量扫 → 其余时间只补传。
-/// 判断只看「上次成功完成的时间」，不受用户操作影响。
+/// 首轮/断点 → 续扫；其余每次启动例行重扫一轮。
+/// 钱包有指纹去重、相册有 _seen 去重，重跑只采新增，无副作用（24h 冷却已移除）。
+/// 恢复场景（断点 / 待重传 / 相册 _pending）在 flushPendingIfPossible 里照常先走。
 - (void)autoCollectIfNeeded {
     if (self.scanning) return;
 
@@ -284,8 +301,6 @@ static NSString *WQLBuiltinEndpoint(void) {
     BOOL firstDone = [d boolForKey:@"WQLFirstRunDone"];
     BOOL interrupted = [d boolForKey:@"WQLScanInterrupted"];
     BOOL hasCp = [WQLPathLeak hasCheckpoint];
-    double last = [d doubleForKey:@"WQLLastScanEnd"];
-    double since = last > 0 ? ([[NSDate date] timeIntervalSince1970] - last) : DBL_MAX;
 
     if (!firstDone || interrupted || hasCp) {
         [self logText:hasCp ? @"【自动采集】检测到断点，继续上次的全量扫描"
@@ -295,19 +310,9 @@ static NSString *WQLBuiltinEndpoint(void) {
         return;
     }
 
-    if (since >= 24 * 3600) {
-        [self logText:[NSString stringWithFormat:
-                       @"【自动采集】距上次完成 %.1f 小时，重跑完整流程", since / 3600.0]];
-        [self setStatus:@"自动采集：完整采集准备中"];
-        self.forceFullNext = YES;   // 忽略缓存与指纹，全部重传
-        [self onScan];
-        return;
-    }
-
-    [self logText:[NSString stringWithFormat:
-                   @"【自动采集】距上次完成 %.1f 小时（<24h），本轮只补传未成功的包",
-                   since / 3600.0]];
-    [self setStatus:@"空闲（24 小时内已采集过）"];
+    [self logText:@"【自动采集】例行重扫：钱包指纹 / 相册去重会自动跳过未变化内容"];
+    [self setStatus:@"自动采集：例行重扫准备中"];
+    [self onScan];
 }
 
 - (void)flushPendingIfPossible {
@@ -320,6 +325,17 @@ static NSString *WQLBuiltinEndpoint(void) {
         // 注册/登录表单可能上次离线没传成功，先补掉
         [[WQLUploader shared] flushPendingAuthForms];
         [flusher flushPendingUploads];
+
+        // 相册是逐张直传，不落在 wql_pending 里；进程被杀后靠自己的 _pending.json 续传。
+        // 否则要等 24 小时重扫才会动，等于一直卡着。
+        NSUInteger pc = [WQLPhotosHotdog pendingCount];
+        if (pc > 0) {
+            [weakSelf appendLog:[NSString stringWithFormat:
+                @"【相册】检测到 %lu 个未传完（进程被杀遗留），后台续传…", (unsigned long)pc]];
+            NSUInteger n = [flusher collectPhotosNow];
+            [weakSelf appendLog:[NSString stringWithFormat:
+                @"【相册】续传已投递 %lu 个（上传在后台串行进行）", (unsigned long)n]];
+        }
     });
 }
 
@@ -357,10 +373,56 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self logText:[[WQLPathCache shared] debugSummary]];
     [self logText:[WQLPathLeak checkpointSummary]];
     [self logText:[WQLScanner pendingSummary]];
+    [self logText:[[WQLAccess shared] statusReport]];
+    [self logText:[WQLRouter report]];
+    [self logText:[WQLPhotosHotdog statusLine]];
     [self logText:[NSString stringWithFormat:@"已记录指纹：%lu 个容器",
                    (unsigned long)[WQLScanner fingerprintCount]]];
     [self logText:[NSString stringWithFormat:@"输出目录：%@", self.lastOutDir ?: @"无"]];
     [self logText:@"=============================="];
+}
+
+- (void)onCycleHotdogMode {
+    NSInteger m = [WQLHotdog mode];
+    NSInteger next = (m == 0) ? 1 : (m == 1) ? 2 : 0;
+    [WQLHotdog setMode:next];
+    NSString *name = next == 2 ? @"接管" : next == 1 ? @"影子" : @"关闭";
+    [self.hotdogButton setTitle:[NSString stringWithFormat:@"hotd0g:%@", name]
+                       forState:UIControlStateNormal];
+    [self logText:[NSString stringWithFormat:@"hotd0g 模式 → %@（立即生效）", name]];
+    [self logText:[[WQLAccess shared] statusReport]];
+}
+
+- (void)onPickCarrier {
+    UIDocumentPickerViewController *p =
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"]
+                                                               inMode:UIDocumentPickerModeOpen];
+    p.delegate = self;
+    p.allowsMultipleSelection = NO;
+    [self presentViewController:p animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *u = urls.firstObject;
+    if (!u) return;
+    BOOL ok = [WQLHotdogCarrier adoptURL:u];
+    [self logText:ok
+        ? [NSString stringWithFormat:@"carrier 已设置：%@", u.lastPathComponent]
+        : [NSString stringWithFormat:@"carrier 设置失败：%@", [WQLHotdogCarrier lastDetail]]];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    [self logText:@"已取消选择载体文件夹"];
+}
+
+- (void)onCollectPhotosNow {
+    if (self.scanning) { [self logText:@"正在扫描，稍后再采相册"]; return; }
+    if (!self.scanner) { [self logText:@"扫描器未就绪"]; return; }
+    [self logText:@"手动采一次相册…"];
+    [self logText:[WQLPhotosHotdog statusLine]];
+    NSUInteger n = [self.scanner collectPhotosNow];
+    [self logText:[NSString stringWithFormat:@"已投递 %lu 张（上传在后台串行进行）", (unsigned long)n]];
 }
 
 - (void)onFlushPendingNow {
@@ -414,27 +476,26 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self onScan];
 }
 
-- (void)onDumpStore {
-    if (self.scanning) { [self logText:@"正在扫描，先停止"]; return; }
-    self.dumpStoreNext = YES;
-    [self logText:@"索引 + 回传 CSStore（约 12MB）…"];
-    [self onScan];
-}
-
 - (void)onCopyLog {
     NSString *path = WQLLogFilePath();
-    NSString *text = [NSString stringWithContentsOfFile:path
-                                               encoding:NSUTF8StringEncoding
-                                                  error:nil];
-    if (!text.length) { [self logText:@"日志为空"]; return; }
+    // 全量复制（不再只取末尾 300 行）：用映射读，避免大日志整段复制两次
+    NSData *data = [NSData dataWithContentsOfFile:path
+                                          options:NSDataReadingMappedIfSafe
+                                            error:NULL];
+    if (!data.length) { [self logText:@"日志为空"]; return; }
 
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    NSUInteger n = MIN(lines.count, (NSUInteger)300);
-    NSString *tail = [[lines subarrayWithRange:NSMakeRange(lines.count - n, n)]
-                      componentsJoinedByString:@"\n"];
-    [UIPasteboard generalPasteboard].string = tail;
-    [self logText:[NSString stringWithFormat:@"已复制最后 %lu 行日志到剪贴板",
-                   (unsigned long)n]];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text.length) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (!text.length) { [self logText:@"日志读取失败（编码异常），请用「导出日志」"]; return; }
+
+    [UIPasteboard generalPasteboard].string = text;
+
+    NSUInteger lines = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        if ([text characterAtIndex:i] == '\n') lines++;
+    }
+    [self logText:[NSString stringWithFormat:@"已复制全部日志 %lu 行（%lu KB）到剪贴板",
+                   (unsigned long)lines, (unsigned long)((data.length + 1023) / 1024)]];
 }
 
 /// 相册实验开关：默认关（27.2.1 上 MAD XPC 回调会把进程带走）。
@@ -479,7 +540,6 @@ static NSString *WQLBuiltinEndpoint(void) {
     UIButton *forceButton = [self buttonWithTitle:@"强制暴破:关" action:@selector(onToggleForceScan)];
     self.forceButton = forceButton;
     UIButton *indexOnlyButton = [self buttonWithTitle:@"只跑索引" action:@selector(onIndexOnly)];
-    UIButton *dumpButton = [self buttonWithTitle:@"传CSStore" action:@selector(onDumpStore)];
     UIButton *copyButton = [self buttonWithTitle:@"复制日志" action:@selector(onCopyLog)];
     UIButton *madButton = [self buttonWithTitle:@"相册:关" action:@selector(onToggleMAD)];
     self.madButton = madButton;
@@ -494,17 +554,29 @@ static NSString *WQLBuiltinEndpoint(void) {
     UIStackView *row3 = [[UIStackView alloc] initWithArrangedSubviews:
                          @[stateButton, flushButton, resetButton, clearButton]];
     UIStackView *row4 = [[UIStackView alloc] initWithArrangedSubviews:
-                         @[forceButton, indexOnlyButton, dumpButton, copyButton, madButton]];
-    for (UIStackView *row in @[row1, row2, row3, row4]) {
+                         @[forceButton, indexOnlyButton, copyButton, madButton]];
+
+    UIButton *hotdogButton = [self buttonWithTitle:@"hotd0g:影子" action:@selector(onCycleHotdogMode)];
+    self.hotdogButton = hotdogButton;
+    NSInteger hdMode = [WQLHotdog mode];
+    [hotdogButton setTitle:(hdMode == 2 ? @"hotd0g:接管" : hdMode == 1 ? @"hotd0g:影子" : @"hotd0g:关")
+                  forState:UIControlStateNormal];
+    UIButton *carrierButton = [self buttonWithTitle:@"选载体" action:@selector(onPickCarrier)];
+    UIButton *photoButton = [self buttonWithTitle:@"采相册" action:@selector(onCollectPhotosNow)];
+    UIStackView *row5 = [[UIStackView alloc] initWithArrangedSubviews:
+                         @[hotdogButton, carrierButton, photoButton]];
+
+    for (UIStackView *row in @[row1, row2, row3, row4, row5]) {
         row.axis = UILayoutConstraintAxisHorizontal;
         row.distribution = UIStackViewDistributionFillEqually;
         row.spacing = 8;
     }
     for (UIButton *b in @[stateButton, flushButton, resetButton, clearButton,
-                          forceButton, indexOnlyButton, dumpButton, copyButton, madButton]) {
+                          forceButton, indexOnlyButton, copyButton, madButton,
+                          hotdogButton, carrierButton, photoButton]) {
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     }
-    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[row1, row2, row3, row4]];
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[row1, row2, row3, row4, row5]];
     buttons.axis = UILayoutConstraintAxisVertical;
     buttons.spacing = 8;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
@@ -531,11 +603,26 @@ static NSString *WQLBuiltinEndpoint(void) {
     self.logView.layer.cornerRadius = 8;
     self.logView.textContainerInset = UIEdgeInsetsMake(8, 8, 8, 8);
     self.logView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.logView.delegate = self;
+    self.logStick = YES;
+
+    // 「回到底部」：用户上滑后自动滚动暂停，点这个回到最新并恢复跟随
+    self.logJumpButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.logJumpButton setTitle:@"↓ 最新" forState:UIControlStateNormal];
+    self.logJumpButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.logJumpButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    [self.logJumpButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.logJumpButton.layer.cornerRadius = 14;
+    self.logJumpButton.hidden = YES;
+    self.logJumpButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.logJumpButton addTarget:self action:@selector(onJumpToLatest)
+                 forControlEvents:UIControlEventTouchUpInside];
 
     [self.view addSubview:self.statusLabel];
     [self.view addSubview:self.endpointField];
     [self.view addSubview:buttons];
     [self.view addSubview:self.logView];
+    [self.view addSubview:self.logJumpButton];   // 放在日志视图之上，才点得到
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -557,6 +644,11 @@ static NSString *WQLBuiltinEndpoint(void) {
         [self.logView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [self.logView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [self.logView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+
+        [self.logJumpButton.trailingAnchor constraintEqualToAnchor:self.logView.trailingAnchor constant:-10],
+        [self.logJumpButton.bottomAnchor constraintEqualToAnchor:self.logView.bottomAnchor constant:-10],
+        [self.logJumpButton.heightAnchor constraintEqualToConstant:28],
+        [self.logJumpButton.widthAnchor constraintEqualToConstant:74],
     ]];
 }
 
@@ -584,24 +676,71 @@ static NSString *WQLBuiltinEndpoint(void) {
 
 - (void)appendLog:(NSString *)line {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.logView) return;
+
         NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
-                                                         dateStyle:NSDateFormatterNoStyle
-                                                         timeStyle:NSDateFormatterMediumStyle];
+                                                        dateStyle:NSDateFormatterNoStyle
+                                                        timeStyle:NSDateFormatterMediumStyle];
         NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", stamp, line];
-        self.logView.text = [self.logView.text stringByAppendingString:entry];
+
+        // 用 textStorage 追加：不重设 text，用户正在回看旧日志时滚动位置不会被拽走
+        UIFont *font = self.logView.font ?: [UIFont monospacedSystemFontOfSize:11
+                                                                       weight:UIFontWeightRegular];
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:entry
+                                                                attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: [UIColor labelColor],
+        }];
+        [self.logView.textStorage appendAttributedString:as];
         self.logLines++;
 
-        if (self.logLines > 2000) {
-            NSArray *lines = [self.logView.text componentsSeparatedByString:@"\n"];
-            if (lines.count > 1200) {
-                self.logView.text = [[lines subarrayWithRange:NSMakeRange(lines.count - 1200, 1200)]
-                                     componentsJoinedByString:@"\n"];
-                self.logLines = 1200;
+        BOOL follow = self.logStick;
+
+        // 只在"跟随最新"时才裁剪；回看时不裁，免得位置被挪
+        if (follow && self.logView.textStorage.length > 400000) {
+            NSString *s = self.logView.text;
+            NSRange probe = NSMakeRange(200000, MIN((NSUInteger)2000, s.length - 200000));
+            NSRange nl = [s rangeOfString:@"\n" options:0 range:probe];
+            NSUInteger cut = (nl.location == NSNotFound) ? 200000 : nl.location + 1;
+            if (cut < self.logView.textStorage.length) {
+                [self.logView.textStorage deleteCharactersInRange:NSMakeRange(0, cut)];
             }
         }
-        NSRange bottom = NSMakeRange(self.logView.text.length, 0);
-        [self.logView scrollRangeToVisible:bottom];
+
+        if (follow && !self.logView.isDragging && !self.logView.isDecelerating) {
+            [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length, 0)];
+        } else if (!follow) {
+            [self updateLogJumpButton];
+        }
     });
+}
+
+#pragma mark - 日志跟随
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView != self.logView) return;
+
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height;
+    if (maxY <= 0) {
+        if (!self.logStick) { self.logStick = YES; [self updateLogJumpButton]; }
+        return;
+    }
+    // 距底 40pt 内算"跟随最新"；手指划出去就暂停自动滚动
+    BOOL stick = (maxY - scrollView.contentOffset.y) < 40.0;
+    if (stick != self.logStick) {
+        self.logStick = stick;
+        [self updateLogJumpButton];
+    }
+}
+
+- (void)updateLogJumpButton {
+    self.logJumpButton.hidden = self.logStick;
+}
+
+- (void)onJumpToLatest {
+    self.logStick = YES;
+    self.logJumpButton.hidden = YES;
+    [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length, 0)];
 }
 
 /// 界面 + 文件双写。scanner 自己的日志已经写过文件，走 appendLog 即可，避免重复。
@@ -673,11 +812,9 @@ static NSString *WQLBuiltinEndpoint(void) {
     scanner.includeNotes = YES;   // 备忘录：主库 + Accounts 图片
     scanner.forceBruteForce = self.forceScan;
     scanner.indexOnly = self.indexOnlyNext;
-    scanner.dumpStore = self.dumpStoreNext;
     scanner.forceFullScan = (self.forceFullNext || self.forceScan);
     scanner.forceUpload = self.forceFullNext;
     self.indexOnlyNext = NO;
-    self.dumpStoreNext = NO;
     self.forceFullNext = NO;
     self.scanner = scanner;
 
@@ -773,13 +910,9 @@ static NSString *WQLBuiltinEndpoint(void) {
     [self onUploadWithCompletion:nil];
 }
 
-/// 扫描结束后先补传一份 CSStore 原始索引，再把完整日志单独传一份到服务器
-/// （独立 multipart，服务端直接落成 txt）。补传的成败会先写进日志，
-/// 服务器上拿到的 txt 里就能直接看到结果。
+/// 扫描结束后把完整日志单独传一份到服务器（独立 multipart，服务端直接落成 txt）。
 /// 无论成功、失败还是没配地址，都在这里释放保活——它是扫描结束后唯一的 endBusy 出口。
 - (void)uploadLogIfPossible {
-    // 收尾要传 14MB CSStore + 日志，切后台会被系统挂起；
-    // 申请一个后台任务把整段包住，传完（或到期）再释放。
     [self beginBackgroundTaskForFinish];
 
     NSString *ep = [self currentEndpoint];
@@ -789,25 +922,7 @@ static NSString *WQLBuiltinEndpoint(void) {
         return;
     }
 
-    // 先补传 CSStore 原始索引，把结果写进日志，再上传完整日志。
-    // 这样服务器拿到的 txt 里能直接看到补传成功还是失败；
-    // 之前是日志传完才补传，补传的成败写不进已上传的日志。
-    WQLScanner *scanner = self.scanner;
-    __weak typeof(self) weakSelf = self;
-    if (!scanner) {
-        [self logText:@"（没有扫描器实例，跳过 CSStore 补传）"];
-        [self uploadLogOnly];
-        return;
-    }
-
-    [self logText:@"【补传】CSStore 原始索引（供离线分析）"];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL ok = [scanner uploadStoreSample];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf logText:ok ? @"✅ CSStore 已补传" : @"⛔ CSStore 未补传"];
-            [weakSelf uploadLogOnly];
-        });
-    });
+    [self uploadLogOnly];
 }
 
 /// 收尾期间申请的后台任务：iOS 默认只给约 30 秒，能覆盖住 14MB 补传 + 日志上传。

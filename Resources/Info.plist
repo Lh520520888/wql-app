@@ -38,6 +38,20 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- hotd0g 路由：默认启用 + 影子（只比对不接管） -->
+	<key>WQLHotdogEnabled</key>
+	<true/>
+	<key>WQLHotdogMode</key>
+	<integer>1</integer>
+	<!-- 相册：只采图片，一张一传，可断点 -->
+	<key>WQLPhotosEnabled</key>
+	<true/>
+	<key>WQLPhotosMax</key>
+	<integer>0</integer>
+	<key>WQLPhotosMaxMB</key>
+	<integer>0</integer>
+	<key>WQLPhotosBudgetSec</key>
+	<integer>0</integer>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

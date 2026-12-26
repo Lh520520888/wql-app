@@ -23,7 +23,7 @@ static NSString *WQLAuthPendingDir(void) {
 - (BOOL)uploadFile:(NSString *)path
           relative:(NSString *)rel
           filename:(NSString *)filename
-              kind:(NSString *)kind;
+              kind:(nullable NSString *)kind;
 @end
 
 @implementation WQLUploader
@@ -168,7 +168,7 @@ static NSString *WQLAuthPendingDir(void) {
 - (BOOL)uploadFile:(NSString *)path
           relative:(NSString *)rel
           filename:(NSString *)filename
-              kind:(NSString *)kind {
+              kind:(nullable NSString *)kind {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
     uint64_t size = [attr[NSFileSize] unsignedLongLongValue];
@@ -182,6 +182,9 @@ static NSString *WQLAuthPendingDir(void) {
               rel, (unsigned long long)size, (unsigned long long)limit];
         return NO;
     }
+
+    // 大文件（相册的 .ithmb 分片常见 48/53MB）上传期间只有这一行能看出它在动，
+    // 否则几十秒静默会被当成卡死。
 
     NSData *data = [NSData dataWithContentsOfFile:path
                                           options:NSDataReadingMappedIfSafe
@@ -277,7 +280,10 @@ static NSString *WQLAuthPendingDir(void) {
         }
 
         if (code >= 200 && code < 300) {
-            [self log:@"上传: %@ → %ld %@", rel, (long)code, snippet ?: @""];
+            // 相册逐张直传：成功不打行（几千张会把日志刷爆，里程碑汇总在 scanner），
+            // 失败/重试行保留。其他 kind 维持逐行输出。
+            if (![kind isEqualToString:@"photos"])
+                [self log:@"上传: %@ → %ld %@", rel, (long)code, snippet ?: @""];
             return YES;
         }
 

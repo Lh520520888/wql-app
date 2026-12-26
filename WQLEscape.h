@@ -10,6 +10,8 @@ typedef NS_ENUM(int64_t, WQLStatus) {
     WQLStatusSymlinkFailed     = -4,
     WQLStatusQueryRejected     = -5,
     WQLStatusTokenRefused      = -6,
+    /// 本系统版本上 worse_query 已被苹果修复（iOS 27.3 beta2 / 24C5049d 起）
+    WQLStatusWQPatched         = -9,
     WQLStatusTargetMissing     = -255,
 };
 

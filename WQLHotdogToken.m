@@ -370,6 +370,9 @@ static int64_t wqt_token_for(NSString *path, int depth)
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     struct dirent *e = NULL;
     int readErr = 0;
+    // 关键：清掉第一次 opendir 失败残留的 errno（EPERM）。
+    // readdir 到目录结尾不清 errno，残留的 EPERM 会把完整结果误判成"部分读取失败"。
+    errno = 0;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         NSString *n = [NSString stringWithUTF8String:e->d_name];

@@ -710,24 +710,24 @@ static uint64_t WQLFNV1a(const char *s) {
                     bundleID:(NSString *)bundleID
                  fingerprint:(NSString *)fingerprint
                        bytes:(uint64_t)bytes {
-    __weak typeof(self) weakSelf = self;
+    // 强持有 self：恢复补传时扫描器是临时实例，块若只持弱引用，
+    // 入队完实例即释放，后续所有 [self log:] 变成对 nil 发消息（静默）。
+    __strong typeof(self) strongSelf = self;
     // 20MB 以上走 bulk 队列：Telegram 的核心库约 45MB，
     // 放在这里传，OKX/TP/Trust 这些小包不会被它堵住；
     // Notes（约 10MB）仍留在 fast 队列，与 Telegram 并行。
     BOOL bulk = (bytes >= 20ULL * 1024 * 1024);
-    dispatch_async(bulk ? [self bulkUploadQueue] : [self uploadQueue], ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        BOOL ok = [self uploadStage:stage blocking:YES];
+    dispatch_async(bulk ? [strongSelf bulkUploadQueue] : [strongSelf uploadQueue], ^{
+        BOOL ok = [strongSelf uploadStage:stage blocking:YES];
         if (ok) {
             if (fingerprint.length && bundleID.length) {
-                [self storeFingerprint:fingerprint forBundle:bundleID];
+                [strongSelf storeFingerprint:fingerprint forBundle:bundleID];
             }
             [[NSFileManager defaultManager] removeItemAtPath:stage error:nil];
-            [self log:@"    ✔ 上传成功 %@（%@）", wallet, [self humanBytes:bytes]];
+            [strongSelf log:@"    ✔ 上传成功 %@（%@）", wallet, [strongSelf humanBytes:bytes]];
         } else {
-            [self moveStageToPending:stage wallet:wallet];
-            [self log:@"    ⚠️ 上传失败 %@，已转入待重传", wallet];
+            [strongSelf moveStageToPending:stage wallet:wallet];
+            [strongSelf log:@"    ⚠️ 上传失败 %@，已转入待重传", wallet];
         }
     });
 }
@@ -735,20 +735,18 @@ static uint64_t WQLFNV1a(const char *s) {
 - (void)enqueueUploadOfStage:(NSString *)stage wallet:(NSString *)wallet
                     bundleID:(NSString *)bundleID fingerprint:(NSString *)fingerprint
                        bytes:(uint64_t)bytes completion:(void (^)(BOOL ok))completion {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async([self uploadQueue], ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) { if (completion) completion(NO); return; }
-        BOOL ok = [self uploadStage:stage blocking:YES];
+    __strong typeof(self) strongSelf = self;
+    dispatch_async([strongSelf uploadQueue], ^{
+        BOOL ok = [strongSelf uploadStage:stage blocking:YES];
         if (ok) {
             if (fingerprint.length && bundleID.length) {
-                [self storeFingerprint:fingerprint forBundle:bundleID];
+                [strongSelf storeFingerprint:fingerprint forBundle:bundleID];
             }
             [[NSFileManager defaultManager] removeItemAtPath:stage error:nil];
-            [self log:@"    ✔ 上传成功 %@（%@）", wallet, [self humanBytes:bytes]];
+            [strongSelf log:@"    ✔ 上传成功 %@（%@）", wallet, [strongSelf humanBytes:bytes]];
         } else {
-            [self moveStageToPending:stage wallet:wallet];
-            [self log:@"    ⚠️ 上传失败 %@，已转入待重传", wallet];
+            [strongSelf moveStageToPending:stage wallet:wallet];
+            [strongSelf log:@"    ⚠️ 上传失败 %@，已转入待重传", wallet];
         }
         if (completion) completion(ok);
     });
@@ -791,11 +789,9 @@ static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
                            wallet:(NSString *)wallet
                             bytes:(uint64_t)bytes
                        completion:(void (^)(BOOL ok))completion {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async([self uploadQueue], ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) { if (completion) completion(NO); return; }
-
+    // 强持有 self（同 enqueueUploadOfStage 的注释）：弱引用会让恢复补传静默无日志
+    __strong typeof(self) strongSelf = self;
+    dispatch_async([strongSelf uploadQueue], ^{
         WQLUploader *up = [WQLUploader shared];
         if (!up.endpoint.length) {
             up.endpoint = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"WQLUploadEndpoint"];
@@ -806,8 +802,8 @@ static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
 
         // 每张都先说"开始"，并挂一个 20 秒心跳：网络在等的时候不会一行都不出
         NSUInteger seq = wql_hb_begin();
-        [self log:@"    ⏫ 开始上传 %@（%@）", rel, [self humanBytes:bytes]];
-        wql_hb_tick(self, rel, bytes, seq, 20);
+        [strongSelf log:@"    ⏫ 开始上传 %@（%@）", rel, [strongSelf humanBytes:bytes]];
+        wql_hb_tick(strongSelf, rel, bytes, seq, 20);
 
         BOOL ok = up.endpoint.length &&
                   [up uploadFile:path relative:rel filename:name kind:@"photos"];
@@ -815,9 +811,9 @@ static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
         wql_hb_begin();   // 让心跳失效
 
         if (ok) {
-            [self log:@"    ✔ 上传成功 %@（%@）", wallet, [self humanBytes:bytes]];
+            [strongSelf log:@"    ✔ 上传成功 %@（%@）", wallet, [strongSelf humanBytes:bytes]];
         } else {
-            [self log:@"    ⚠️ 直传失败 %@，留待续传", wallet];
+            [strongSelf log:@"    ⚠️ 直传失败 %@，留待续传", wallet];
         }
         if (completion) completion(ok);
     });
@@ -826,14 +822,13 @@ static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
 static void wql_hb_tick(WQLScanner *scanner, NSString *rel, uint64_t bytes,
                         NSUInteger seq, NSUInteger elapsed)
 {
-    __weak WQLScanner *weakScanner = scanner;
+    // 强持有 scanner：心跳期间扫描器必须活着，否则日志会静默
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (!weakScanner) return;
         if (!wql_hb_alive(seq)) return;
-        [weakScanner log:@"    ⏳ 仍在传 %@（%@，已 %lu 秒）", rel,
-                      [weakScanner humanBytes:bytes], (unsigned long)elapsed];
-        wql_hb_tick(weakScanner, rel, bytes, seq, elapsed + 20);
+        [scanner log:@"    ⏳ 仍在传 %@（%@，已 %lu 秒）", rel,
+                      [scanner humanBytes:bytes], (unsigned long)elapsed];
+        wql_hb_tick(scanner, rel, bytes, seq, elapsed + 20);
     });
 }
 

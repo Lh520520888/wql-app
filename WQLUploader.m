@@ -280,7 +280,10 @@ static NSString *WQLAuthPendingDir(void) {
         }
 
         if (code >= 200 && code < 300) {
-            [self log:@"上传: %@ → %ld %@", rel, (long)code, snippet ?: @""];
+            // 相册逐张直传：成功不打行（几千张会把日志刷爆，里程碑汇总在 scanner），
+            // 失败/重试行保留。其他 kind 维持逐行输出。
+            if (![kind isEqualToString:@"photos"])
+                [self log:@"上传: %@ → %ld %@", rel, (long)code, snippet ?: @""];
             return YES;
         }
 
